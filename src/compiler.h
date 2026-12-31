@@ -26,6 +26,10 @@ public:
 
     // 完成链接并把代码装入可执行内存（tcc_relocate）
     void relocate();
+    // 让被编译的程序可以使用宿主中的函数/变量（tcc_add_symbol），须在 relocate 之前调用
+    void addSymbol(const std::string& name, const void* addr) { linker_.defineAbsolute(name, addr); }
+    // 加载动态库，程序中未定义的函数也会到其中查找（tcc_add_library）；失败返回 false
+    bool addLibrary(const std::string& name) { return linker_.addLibrary(name); }
     // 取得符号地址（tcc_get_symbol），需先 relocate
     void* getSymbol(const std::string& name);
     // 调用 main(argc, argv) 并返回其返回值（tcc_run）

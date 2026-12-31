@@ -2,13 +2,14 @@
 //
 // tcc 的 tccelf.c 维护 ELF 风格的符号表（symtab_section）与段；
 // tccrun.c 的 tcc_relocate() 把段装入内存并完成重定位。
-// 支持 text/data 两个段、全局/局部符号，以及 PC32/Abs64 两种重定位。
+// 支持 text/data 两个段、全局/局部符号、宿主进程中的绝对地址符号，以及 PC32/Abs64 两种重定位。
 #pragma once
 
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "host_symbols.h"
 #include "jit_memory.h"
 #include "section.h"
 
@@ -16,7 +17,8 @@ namespace mtcc {
 
 // Data：已初始化（以及零初始化）的全局数据。tcc 还单独有 bss 段存放零初始化数据，
 // 以节省可执行文件体积；我们直接在内存中运行，没有这个必要，统一放进 data。
-enum class SecKind { Undef, Text, Data };
+// Abs：绝对地址符号（ELF 的 SHN_ABS）—— 宿主进程中的函数/变量，地址在编译器之外已经确定。
+enum class SecKind { Undef, Text, Data, Abs };
 
 // 重定位类型（对应 ELF 的 R_X86_64_PC32 / R_X86_64_64）
 enum class RelType {
@@ -28,6 +30,7 @@ struct LinkSymbol {
     std::string name;
     SecKind sec = SecKind::Undef; // Undef 表示只声明未定义
     size_t offset = 0;            // 在所属段中的偏移
+    uint64_t addr = 0;            // sec == Abs 时的绝对地址
 };
 
 // 一条重定位记录：“在 sec 段的 offset 处，填入符号 sym 的地址（按 type 计算）”
@@ -54,6 +57,10 @@ public:
     int addLocalSymbol(const std::string& name);
     int findSymbol(const std::string& name) const;
     void defineSymbol(int idx, SecKind sec, size_t offset);
+    // 定义一个绝对地址符号（tcc_add_symbol）：让被编译的程序可以调用/访问宿主中的函数或变量
+    void defineAbsolute(const std::string& name, const void* addr);
+    // 加载动态库，未定义符号也会在其中查找（tcc_add_library）
+    bool addLibrary(const std::string& name) { return host_.addLibrary(name); }
     const LinkSymbol& symbol(int idx) const { return syms_[idx]; }
 
     // 记录一条重定位（tcc 的 put_elf_reloc / greloca）
@@ -70,12 +77,17 @@ public:
 
 private:
     size_t sectionBase(SecKind k) const { return k == SecKind::Data ? dataBase_ : 0; }
+    uint64_t symbolValue(const LinkSymbol& s) const;
+    void resolveUndefined();
+    bool isCallSite(const Reloc& r) const;
 
     std::vector<LinkSymbol> syms_;
     std::vector<Reloc> relocs_;
     std::unordered_map<std::string, int> index_;
+    HostLibraries host_;
     ExecMemory mem_;
     size_t dataBase_ = 0; // data 段在装入内存中的偏移（紧跟在 text 之后）
+    size_t pltBase_ = 0;  // 跳板区（PLT）在装入内存中的偏移（紧跟在 data 之后）
     bool relocated_ = false;
 };
 

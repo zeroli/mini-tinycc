@@ -21,6 +21,7 @@ public:
     size_t size() const { return data_.size(); }
     const std::vector<uint8_t>& bytes() const { return data_; }
     uint8_t* data() { return data_.data(); }
+    const uint8_t* data() const { return data_.data(); }
 
     void emit8(uint8_t v) { data_.push_back(v); }
     void emit16(uint16_t v) { emitBytes(&v, 2); }
