@@ -41,6 +41,7 @@ TypePtr Parser::declSpec() {
 
 Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
     if (type->isVoid()) errorAt(loc, "变量 '" + name + "' 不能是 void 类型");
+    if (type->isArray() && type->arrayLen < 0) errorAt(loc, "数组 '" + name + "' 的长度未知");
     Symbol s;
     s.name = name;
     s.kind = SymKind::Var;
@@ -52,15 +53,66 @@ Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const
     return p;
 }
 
-// 局部变量声明：int a, b = 1, c;
+// 声明符（tcc 的 type_decl）：在基本类型之上叠加 '*' 与 '[N]'。
+//   int *p        → 指向 int 的指针
+//   int a[2][3]   → 2 个元素的数组，每个元素是 int[3]
+//   int *a[4]     → 4 个 int* 组成的数组
+// nameTok 为空表示“抽象声明符”（类型名中没有变量名，如 sizeof(int*)）。
+// 本项目不支持带括号的声明符（如函数指针 int (*f)(int)）。
+TypePtr Parser::declarator(TypePtr base, Token* nameTok) {
+    while (accept(TK::Star)) base = pointerTo(base);
+    if (nameTok) {
+        if (!tok_.is(TK::Ident)) error("此处需要标识符");
+        *nameTok = tok_;
+        next();
+    }
+    return arraySuffix(base);
+}
+
+// 数组后缀从左到右书写，但类型要从右向左构造：int a[2][3] 是“2 个 int[3]”
+TypePtr Parser::arraySuffix(TypePtr base) {
+    if (!accept(TK::LBracket)) return base;
+    int len = -1;
+    if (!tok_.is(TK::RBracket)) {
+        int64_t n = constExpr();
+        if (n < 0) error("数组长度不能为负数");
+        len = static_cast<int>(n);
+    }
+    expect(TK::RBracket, "']'");
+    TypePtr elem = arraySuffix(base);
+    if (elem->isVoid()) error("不能声明 void 数组");
+    if (elem->isArray() && elem->arrayLen < 0) error("多维数组只有第一维可以省略长度");
+    return arrayOf(elem, len);
+}
+
+// 类型名：sizeof(int *)、(char)x 等处使用
+TypePtr Parser::typeName() {
+    TypePtr base = declSpec();
+    return declarator(base, nullptr);
+}
+
+// 常量表达式（数组长度、case 标签、枚举值……）
+int64_t Parser::constExpr() {
+    // 常量表达式必须在编译期求值：即使测试时关闭了常量折叠，这里也要强制打开
+    bool savedFold = gen_.foldConstants;
+    gen_.foldConstants = true;
+    condExpr();
+    gen_.foldConstants = savedFold;
+    if (!gen_.vtopIsConst()) error("此处需要整数常量表达式");
+    int64_t v = gen_.vtop().c;
+    gen_.vpop();
+    return v;
+}
+
+// 局部变量声明：int a, *p, arr[10], b = 1;
 void Parser::localDeclaration() {
     TypePtr base = declSpec();
     for (;;) {
-        if (!tok_.is(TK::Ident)) error("此处需要变量名");
-        Token nameTok = tok_;
-        next();
-        Symbol* sym = declareLocal(nameTok.text, base, nameTok.loc);
+        Token nameTok;
+        TypePtr ty = declarator(base, &nameTok);
+        Symbol* sym = declareLocal(nameTok.text, ty, nameTok.loc);
         if (accept(TK::Assign)) {
+            if (sym->type->isArray()) error("暂不支持数组的初始化");
             // 初始化就是一次普通的赋值：压入变量，计算右值，vstore
             gen_.vpushLocal(sym->type, sym->offset);
             assignExpr();
@@ -75,8 +127,10 @@ void Parser::localDeclaration() {
 void Parser::parseTranslationUnit() {
     while (!tok_.is(TK::Eof)) {
         TypePtr base = declSpec();
+        Token nameTok;
+        while (accept(TK::Star)) base = pointerTo(base); // 返回指针的函数：int *f(...)
         if (!tok_.is(TK::Ident)) error("此处需要函数名");
-        Token nameTok = tok_;
+        nameTok = tok_;
         next();
         expect(TK::LParen, "'('");
         std::vector<std::string> names;
@@ -105,11 +159,15 @@ TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* name
         }
         SourceLoc ploc = tok_.loc;
         TypePtr pt = declSpec();
+        while (accept(TK::Star)) pt = pointerTo(pt);
         std::string pname;
         if (tok_.is(TK::Ident)) {
             pname = tok_.text;
             next();
         }
+        pt = arraySuffix(pt);
+        // 数组形参实际上是指针：int f(int a[]) 等价于 int f(int *a)
+        if (pt->isArray()) pt = pointerTo(pt->base);
         if (pt->isVoid()) {
             // (void) 表示没有参数
             if (params.empty() && pname.empty() && tok_.is(TK::RParen)) break;
@@ -400,6 +458,7 @@ void Parser::condExpr() {
     int slot = gen_.allocLocal(8, 8);
 
     expr();
+    gen_.decay();
     TypePtr t1 = gen_.vtop().type;
     if (t1->isVoid()) gen_.vpop();
     else gen_.vstoreSlot(slot);
@@ -408,6 +467,7 @@ void Parser::condExpr() {
 
     expect(TK::Colon, "':'");
     condExpr();
+    gen_.decay();
     TypePtr t2 = gen_.vtop().type;
     if (t2->isVoid()) gen_.vpop();
     else gen_.vstoreSlot(slot);
@@ -494,6 +554,16 @@ void Parser::unaryExpr() {
     } else if (accept(TK::Not)) {
         unaryExpr();
         gen_.genLogicalNot();
+    } else if (accept(TK::Amp)) {
+        unaryExpr();
+        // 数组名本身不是左值（它的“值”就是地址），&arr 得到指向整个数组的指针，地址不变
+        if (gen_.vtop().type->isArray() && !gen_.vtop().lval) gen_.vtop().type = pointerTo(gen_.vtop().type);
+        else gen_.genAddrOf();
+    } else if (accept(TK::Star)) {
+        unaryExpr();
+        gen_.genDeref();
+    } else if (accept(TK::KwSizeof)) {
+        sizeofExpr();
     } else if (tok_.is(TK::Inc) || tok_.is(TK::Dec)) {
         TK op = tok_.kind == TK::Inc ? TK::Plus : TK::Minus;
         next();
@@ -502,6 +572,36 @@ void Parser::unaryExpr() {
     } else {
         postfixExpr();
     }
+}
+
+// sizeof(类型名) 或 sizeof 表达式。结果类型为 unsigned long（size_t）。
+// 对表达式只需要它的类型：先拍快照，照常分析（可能生成代码），取得类型后整体回滚。
+// 所以 sizeof(i++) 不会真的让 i 自增 —— 和 C 标准要求的一样。
+void Parser::sizeofExpr() {
+    TypePtr ty;
+    if (tok_.is(TK::LParen)) {
+        next();
+        if (isTypeName()) {
+            ty = typeName();
+            expect(TK::RParen, "')'");
+        } else {
+            CodeGen::Snapshot snap = gen_.snapshot();
+            gen_.allowCode();
+            expr();
+            expect(TK::RParen, "')'");
+            ty = gen_.vtop().type;
+            gen_.restore(snap);
+        }
+    } else {
+        CodeGen::Snapshot snap = gen_.snapshot();
+        gen_.allowCode();
+        unaryExpr();
+        ty = gen_.vtop().type;
+        gen_.restore(snap);
+    }
+    if (ty->isVoid() || ty->isFunc()) error("不能对 '" + typeToString(ty) + "' 求 sizeof");
+    if (ty->isArray() && ty->arrayLen < 0) error("不能对长度未知的数组求 sizeof");
+    gen_.vpushi(ty->size, tyULong());
 }
 
 // ++x / --x / x++ / x--
@@ -535,6 +635,12 @@ void Parser::postfixExpr() {
             incDec(false, op);
         } else if (accept(TK::LParen)) {
             callExpr();
+        } else if (accept(TK::LBracket)) {
+            // a[i] 就是 *(a + i)：指针算术会自动乘以元素大小
+            expr();
+            expect(TK::RBracket, "']'");
+            gen_.genOp(TK::Plus);
+            gen_.genDeref();
         } else {
             break;
         }
@@ -551,6 +657,7 @@ void Parser::callExpr() {
     if (!tok_.is(TK::RParen)) {
         for (;;) {
             assignExpr();
+            gen_.decay();
             const TypePtr& at = gen_.vtop().type;
             if (at->isVoid()) error("void 值不能作为实参");
             if (ft->hasProto && static_cast<size_t>(n) < ft->params.size())
@@ -571,8 +678,13 @@ void Parser::callExpr() {
 void Parser::pushIdent(const Token& t) {
     Symbol* s = syms_.lookup(t.text);
     if (!s) errorAt(t.loc, "未声明的标识符 '" + t.text + "'");
-    if (s->kind == SymKind::Func) gen_.vpushSym(s->type, s->linkSym);
-    else gen_.vpushLocal(s->type, s->offset);
+    if (s->kind == SymKind::Func) {
+        gen_.vpushSym(s->type, s->linkSym);
+    } else {
+        gen_.vpushLocal(s->type, s->offset);
+        // 数组变量的“值”是它的首地址，不是左值（不能 arr = ...）
+        if (s->type->isArray()) gen_.vtop().lval = false;
+    }
 }
 
 // 整数常量的类型：能放进 int 就是 int，否则依次尝试 unsigned int、long、unsigned long

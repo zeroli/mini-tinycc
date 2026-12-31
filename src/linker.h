@@ -52,6 +52,8 @@ public:
     // 记录一条重定位（tcc 的 put_elf_reloc / greloca）
     void addReloc(SecKind sec, size_t offset, int sym, RelType type, int64_t addend);
     const std::vector<Reloc>& relocs() const { return relocs_; }
+    // 丢弃第 n 条之后的重定位（配合代码回滚使用）
+    void truncateRelocs(size_t n) { relocs_.resize(n); }
 
     // 把各段装入可执行内存并完成重定位（tcc_relocate）
     void relocate();

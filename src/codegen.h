@@ -94,6 +94,13 @@ public:
     void genCast(const TypePtr& t);
     // 逻辑非 !x：对比较结果只需翻转条件码，不生成任何指令
     void genLogicalNot();
+    // 取地址 &x：把栈顶左值变成指向它的指针（tcc 中 unary() 的 '&' 分支）
+    void genAddrOf();
+    // 解引用 *p：把栈顶指针变成它所指向的左值（tcc 的 indir）
+    void genDeref();
+    // 数组类型的值退化为指向首元素的指针（值本身就是地址，只需改类型）
+    void decayAt(size_t i);
+    void decay() { decayAt(vstack_.size() - 1); }
     // 栈顶是一个常量吗（不含符号地址、非左值）
     bool vtopIsConst() const;
     // 弹出栈顶，按 8 字节存入栈槽 slot（条件表达式 ?: 用）
@@ -140,6 +147,23 @@ public:
     X86Asm& as() { return asm_; }
     Linker& linker() { return linker_; }
 
+    // ------------------------------------------------------------------
+    // 代码生成状态的快照与回滚（sizeof 用）
+    // sizeof expr 只需要表达式的类型，不应留下任何代码。tcc 用全局开关 nocode_wanted
+    // 抑制代码输出；我们采用更直观的办法：照常分析并生成代码，事后整体回滚。
+    // ------------------------------------------------------------------
+    struct Snapshot {
+        size_t textSize = 0;
+        size_t nrelocs = 0;
+        std::vector<SValue> vstack;
+        bool inFunction = false;
+        int loc = 0;
+    };
+    Snapshot snapshot() const;
+    void restore(const Snapshot& s);
+    // 无论是否在函数内都允许生成代码（只在可回滚的分析中使用）
+    void allowCode() { inFunction_ = true; }
+
 private:
     // ---- 寄存器分配 ----
     int refCount(int r) const;   // 有多少个值栈项正在使用寄存器 r
@@ -153,6 +177,7 @@ private:
     void needCode();                   // 需要生成代码时调用：检查是否在函数内
 
     void foldConst(TK op);
+    void genOpPtr(TK op);
     int gjcc(int cc, int chain);
     bool isFlagLike(size_t i) const {
         VKind k = vstack_[i].kind;

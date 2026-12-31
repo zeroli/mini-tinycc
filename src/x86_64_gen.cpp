@@ -32,6 +32,7 @@ void CodeGen::load(int r, const SValue& v) {
         break;
     case VKind::Reg:
         if (v.lval) asm_.load(r, v.reg, static_cast<int32_t>(v.c), size, uns);
+        else if (v.c != 0) asm_.lea(r, v.reg, static_cast<int32_t>(v.c)); // 地址 reg + c
         else if (r != v.reg) asm_.movRR(r, v.reg);
         break;
     case VKind::LLocal:

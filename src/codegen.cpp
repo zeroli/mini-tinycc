@@ -131,7 +131,7 @@ void CodeGen::saveRegs(size_t n) {
 int CodeGen::gvAt(size_t i) {
     SValue& v = vstack_[i];
     if (v.type->isStructOrUnion()) errorAt(loc, "不能把结构体装入寄存器");
-    if (v.kind == VKind::Reg && !v.lval && refCount(v.reg) == 1) return v.reg;
+    if (v.kind == VKind::Reg && !v.lval && v.c == 0 && refCount(v.reg) == 1) return v.reg;
     needCode();
     int r;
     if (v.kind == VKind::Reg && refCount(v.reg) == 1) r = v.reg; // 复用地址寄存器
@@ -147,7 +147,7 @@ int CodeGen::gvAt(size_t i) {
 
 void CodeGen::loadInto(size_t i, int r) {
     SValue& v = vstack_[i];
-    if (v.kind == VKind::Reg && !v.lval && v.reg == r && refCount(r) == 1) return;
+    if (v.kind == VKind::Reg && !v.lval && v.c == 0 && v.reg == r && refCount(r) == 1) return;
     needCode();
     bool own = v.kind == VKind::Reg && v.reg == r;
     if (refCount(r) > (own ? 1 : 0)) saveReg(r);
@@ -298,6 +298,7 @@ static int64_t normalizeConst(int64_t v, const TypePtr& t) {
 }
 
 void CodeGen::genCast(const TypePtr& t) {
+    decay();
     SValue& v = vtop();
     TypePtr from = v.type;
     if (t->isVoid()) {
@@ -393,6 +394,12 @@ void CodeGen::foldConst(TK op) {
 }
 
 void CodeGen::genOp(TK op) {
+    decayAt(vstack_.size() - 2);
+    decay();
+    if (vstack_[vstack_.size() - 2].type->isPtr() || vtop().type->isPtr()) {
+        genOpPtr(op);
+        return;
+    }
     SValue& a = vstack_[vstack_.size() - 2];
     SValue& b = vtop();
     if (!a.type->isInteger() || !b.type->isInteger())
@@ -417,6 +424,144 @@ void CodeGen::genOp(TK op) {
     }
     genOpInt(op);
     if (isCompareOp(op)) vtop().type = tyInt();
+}
+
+// 指针参与的运算（tcc 的 gen_op 中 VT_PTR 分支）：
+//   p + n / p - n  → 地址加减 n * sizeof(*p)
+//   p - q          → (地址差) / sizeof(*p)，类型为 long（ptrdiff_t）
+//   p < q, p == 0  → 按 64 位无符号数比较
+void CodeGen::genOpPtr(TK op) {
+    size_t ia = vstack_.size() - 2;
+    TypePtr ta = vstack_[ia].type, tb = vtop().type;
+    bool pa = ta->isPtr(), pb = tb->isPtr();
+
+    if (isCompareOp(op)) {
+        if ((!pa && !ta->isInteger()) || (!pb && !tb->isInteger()))
+            errorAt(loc, "无效的指针比较");
+        genCast(tyULong());
+        vswap();
+        genCast(tyULong());
+        vswap();
+        if (foldConstants && vstack_[ia].kind == VKind::Const && !vstack_[ia].lval &&
+            vstack_[ia].sym < 0 && vtopIsConst()) {
+            foldConst(op);
+        } else {
+            genOpInt(op);
+        }
+        vtop().type = tyInt();
+        return;
+    }
+
+    auto elemSize = [&](const TypePtr& p) {
+        const TypePtr& e = p->base;
+        if (e->isVoid() || e->isFunc() || e->size <= 0)
+            errorAt(loc, "不能对 '" + typeToString(p) + "' 做指针算术运算");
+        return static_cast<int64_t>(e->size);
+    };
+
+    if (op == TK::Minus && pa && pb) {
+        if (!sameType(ta->base, tb->base)) errorAt(loc, "两个指针指向的类型不同，不能相减");
+        int64_t sz = elemSize(ta);
+        genCast(tyLong());
+        vswap();
+        genCast(tyLong());
+        vswap();
+        genOp(TK::Minus);
+        vpushi(sz, tyLong());
+        genOp(TK::Slash);
+        return;
+    }
+
+    if ((op == TK::Plus || op == TK::Minus) && pa != pb) {
+        if (pb) {
+            if (op == TK::Minus) errorAt(loc, "整数不能减去指针");
+            vswap(); // 统一成 指针 + 整数
+        }
+        TypePtr pt = vstack_[ia].type;
+        if (!vtop().type->isInteger()) errorAt(loc, "指针只能与整数相加减");
+        int64_t sz = elemSize(pt);
+        genCast(tyLong());
+        if (vtopIsConst()) {
+            int64_t k = vtop().c * sz;
+            SValue& p = vstack_[ia];
+            // 地址常量 + 常量偏移：直接折叠进 c（符号地址 sym+c 总是折叠，这样
+            // &arr[2] 这类表达式在全局初始化中仍然是“常量”）
+            if (p.kind == VKind::Const && !p.lval && (foldConstants || p.sym >= 0)) {
+                p.c += op == TK::Plus ? k : -k;
+                vpop();
+                return;
+            }
+            vtop().c = k;
+        } else if (sz != 1) {
+            vpushi(sz, tyLong());
+            genOp(TK::Star);
+        }
+        genOpInt(op);
+        vtop().type = pt;
+        return;
+    }
+    errorAt(loc, "运算符的操作数类型无效：'" + typeToString(ta) + "' 与 '" + typeToString(tb) + "'");
+}
+
+// ---------------------------------------------------------------------------
+// 指针与数组
+// ---------------------------------------------------------------------------
+
+void CodeGen::decayAt(size_t i) {
+    SValue& v = vstack_[i];
+    if (v.type->isArray()) v.type = pointerTo(v.type->base);
+}
+
+void CodeGen::genAddrOf() {
+    SValue& v = vtop();
+    if (!v.lval) errorAt(loc, "只能对左值取地址");
+    TypePtr pt = pointerTo(v.type);
+    if (v.kind == VKind::LLocal) {
+        // 地址被溢出到了栈槽里：取回来即可
+        int r = getReg();
+        SValue& nv = vtop();
+        asm_.load(r, RBP, nv.slot, 8, true);
+        nv.kind = VKind::Reg;
+        nv.reg = r;
+    }
+    SValue& nv = vtop();
+    nv.lval = false; // Local → rbp+c；Reg → reg+c；Const+sym → sym+c
+    nv.type = pt;
+    if (nv.kind == VKind::Reg && nv.c != 0) gv(); // 保持“非左值寄存器的 c 为 0”
+}
+
+void CodeGen::genDeref() {
+    decay();
+    SValue& v = vtop();
+    if (!v.type->isPtr()) errorAt(loc, "'*' 的操作数不是指针：'" + typeToString(v.type) + "'");
+    TypePtr bt = v.type->base;
+    if (bt->isVoid()) errorAt(loc, "不能解引用 void 指针");
+    // 指针值若本身在内存里（左值）或是一个普通整数常量，先装入寄存器；
+    // 若它已是“地址”形式（rbp+c、reg、sym+c），直接加上左值标记即可，一条指令都不用生成。
+    if (v.lval || isFlagLike(vstack_.size() - 1) || (v.kind == VKind::Const && v.sym < 0)) gv();
+    SValue& nv = vtop();
+    nv.type = bt;
+    nv.lval = true;
+    // 数组左值的“值”就是它的地址
+    if (bt->isArray()) nv.lval = false;
+}
+
+CodeGen::Snapshot CodeGen::snapshot() const {
+    Snapshot s;
+    s.textSize = linker_.text.size();
+    s.nrelocs = linker_.relocs().size();
+    s.vstack = vstack_;
+    s.inFunction = inFunction_;
+    s.loc = loc_;
+    return s;
+}
+
+void CodeGen::restore(const Snapshot& s) {
+    linker_.text.resize(s.textSize);
+    linker_.truncateRelocs(s.nrelocs);
+    vstack_ = s.vstack;
+    inFunction_ = s.inFunction;
+    loc_ = s.loc;
 }
 
 } // namespace mtcc
