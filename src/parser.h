@@ -34,7 +34,9 @@ private:
     // ---- 声明 ----
     bool isTypeName() const;
     TypePtr declSpec();
-    void funcDefinition(const TypePtr& retType, const std::string& name);
+    TypePtr paramList(const TypePtr& retType, std::vector<std::string>* names);
+    Symbol* declareFunction(const Token& nameTok, const TypePtr& ft);
+    void funcDefinition(Symbol* fs, const std::vector<std::string>& names);
     void localDeclaration();
     Symbol* declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc);
 
@@ -61,6 +63,7 @@ private:
 
     void pushNumber(const Token& t);
     void pushIdent(const Token& t);
+    void callExpr();
     void incDec(bool prefix, TK op);
 
     TokenSource& src_;

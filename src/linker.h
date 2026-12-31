@@ -16,10 +16,25 @@ namespace mtcc {
 
 enum class SecKind { Undef, Text };
 
+// 重定位类型（对应 ELF 的 R_X86_64_PC32 / R_X86_64_64）
+enum class RelType {
+    PC32,  // 写入 32 位相对地址：S + A - P
+    Abs64, // 写入 64 位绝对地址：S + A
+};
+
 struct LinkSymbol {
     std::string name;
     SecKind sec = SecKind::Undef; // Undef 表示只声明未定义
     size_t offset = 0;            // 在所属段中的偏移
+};
+
+// 一条重定位记录：“在 sec 段的 offset 处，填入符号 sym 的地址（按 type 计算）”
+struct Reloc {
+    SecKind sec = SecKind::Text;
+    size_t offset = 0;
+    int sym = -1;
+    RelType type = RelType::PC32;
+    int64_t addend = 0;
 };
 
 class Linker {
@@ -34,7 +49,11 @@ public:
     void defineSymbol(int idx, SecKind sec, size_t offset);
     const LinkSymbol& symbol(int idx) const { return syms_[idx]; }
 
-    // 把各段装入可执行内存（tcc_relocate）
+    // 记录一条重定位（tcc 的 put_elf_reloc / greloca）
+    void addReloc(SecKind sec, size_t offset, int sym, RelType type, int64_t addend);
+    const std::vector<Reloc>& relocs() const { return relocs_; }
+
+    // 把各段装入可执行内存并完成重定位（tcc_relocate）
     void relocate();
     bool relocated() const { return relocated_; }
     // 取得已装入内存的符号地址（tcc_get_symbol），找不到返回 nullptr
@@ -42,6 +61,7 @@ public:
 
 private:
     std::vector<LinkSymbol> syms_;
+    std::vector<Reloc> relocs_;
     std::unordered_map<std::string, int> index_;
     ExecMemory mem_;
     bool relocated_ = false;

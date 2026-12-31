@@ -31,14 +31,16 @@ void Parser::error(const std::string& msg) { errorAt(tok_.loc, msg); }
 // 声明
 // ---------------------------------------------------------------------------
 
-bool Parser::isTypeName() const { return tok_.is(TK::KwInt); }
+bool Parser::isTypeName() const { return tok_.is(TK::KwInt) || tok_.is(TK::KwVoid); }
 
 TypePtr Parser::declSpec() {
     if (accept(TK::KwInt)) return tyInt();
+    if (accept(TK::KwVoid)) return tyVoid();
     error("此处需要类型名");
 }
 
 Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
+    if (type->isVoid()) errorAt(loc, "变量 '" + name + "' 不能是 void 类型");
     Symbol s;
     s.name = name;
     s.kind = SymKind::Var;
@@ -74,23 +76,98 @@ void Parser::parseTranslationUnit() {
     while (!tok_.is(TK::Eof)) {
         TypePtr base = declSpec();
         if (!tok_.is(TK::Ident)) error("此处需要函数名");
-        std::string name = tok_.text;
+        Token nameTok = tok_;
         next();
         expect(TK::LParen, "'('");
-        expect(TK::RParen, "')'");
-        funcDefinition(base, name);
+        std::vector<std::string> names;
+        TypePtr ft = paramList(base, &names);
+        Symbol* fs = declareFunction(nameTok, ft);
+        if (accept(TK::Semi)) continue; // 只是函数原型（声明）
+        if (!tok_.is(TK::LBrace)) error("函数声明后需要 ';' 或函数体");
+        if (fs->defined) errorAt(nameTok.loc, "函数 '" + nameTok.text + "' 重复定义");
+        // 定义时以定义处的参数名为准（原型中的参数名可以不同或省略）
+        fs->type = ft;
+        funcDefinition(fs, names);
     }
 }
 
-void Parser::funcDefinition(const TypePtr& retType, const std::string& name) {
-    Linker& lk = gen_.linker();
-    int sym = lk.addSymbol(name);
-    if (lk.symbol(sym).sec != SecKind::Undef) error("函数 '" + name + "' 重复定义");
-    lk.defineSymbol(sym, SecKind::Text, gen_.as().pos());
+// 参数列表（已吃掉 '('）：( )、(void)、(int a, int b)、(int fmt, ...)
+// 返回函数类型，参数名放入 names（未命名参数为空串）
+TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* names) {
+    std::vector<Param> params;
+    bool variadic = false;
+    if (accept(TK::RParen)) return funcType(retType, {}, false, false); // int f()：参数未知
+    for (;;) {
+        if (accept(TK::Ellipsis)) {
+            if (params.empty()) error("'...' 之前至少需要一个具名参数");
+            variadic = true;
+            break;
+        }
+        SourceLoc ploc = tok_.loc;
+        TypePtr pt = declSpec();
+        std::string pname;
+        if (tok_.is(TK::Ident)) {
+            pname = tok_.text;
+            next();
+        }
+        if (pt->isVoid()) {
+            // (void) 表示没有参数
+            if (params.empty() && pname.empty() && tok_.is(TK::RParen)) break;
+            errorAt(ploc, "参数不能是 void 类型");
+        }
+        params.push_back(Param{pname, pt});
+        names->push_back(pname);
+        if (!accept(TK::Comma)) break;
+    }
+    expect(TK::RParen, "')'");
+    return funcType(retType, std::move(params), variadic, true);
+}
 
-    curRetType_ = retType;
-    gen_.genProlog();
+// 在全局作用域登记函数：第一次出现时同时在链接器中创建符号；
+// 再次出现（原型 + 定义）时检查前后类型一致。
+Symbol* Parser::declareFunction(const Token& nameTok, const TypePtr& ft) {
+    Symbol* s = syms_.lookupGlobal(nameTok.text);
+    if (s) {
+        if (s->kind != SymKind::Func) errorAt(nameTok.loc, "'" + nameTok.text + "' 重复声明为不同种类的符号");
+        bool compatible = sameType(s->type, ft) || !s->type->hasProto || !ft->hasProto;
+        if (!compatible || !sameType(s->type->base, ft->base))
+            errorAt(nameTok.loc, "函数 '" + nameTok.text + "' 的声明与之前的声明冲突");
+        if (!s->type->hasProto) s->type = ft;
+        return s;
+    }
+    Symbol ns;
+    ns.name = nameTok.text;
+    ns.kind = SymKind::Func;
+    ns.type = ft;
+    ns.loc = nameTok.loc;
+    ns.isGlobal = true;
+    ns.linkSym = gen_.linker().addSymbol(nameTok.text);
+    return syms_.declare(ns);
+}
+
+void Parser::funcDefinition(Symbol* fs, const std::vector<std::string>& names) {
+    Linker& lk = gen_.linker();
+    // 同一个 Compiler 可以多次 compileString（多个翻译单元），链接器符号是共享的
+    if (lk.symbol(fs->linkSym).sec != SecKind::Undef) error("函数 '" + fs->name + "' 重复定义");
+    lk.defineSymbol(fs->linkSym, SecKind::Text, gen_.as().pos());
+    fs->defined = true;
+
+    const TypePtr& ft = fs->type;
+    curRetType_ = ft->base;
+    std::vector<int> offs = gen_.genProlog(static_cast<int>(ft->params.size()));
+    syms_.pushScope(); // 参数作用域
+    for (size_t i = 0; i < ft->params.size(); ++i) {
+        if (names[i].empty()) error("函数定义中的参数必须有名字");
+        Symbol p;
+        p.name = names[i];
+        p.kind = SymKind::Var;
+        p.type = ft->params[i].type;
+        p.loc = tok_.loc;
+        p.offset = offs[i];
+        if (!syms_.declare(p)) error("参数 '" + names[i] + "' 重复");
+    }
     block();
+    syms_.popScope();
     gen_.genEpilog();
 }
 
@@ -132,9 +209,15 @@ void Parser::statement() {
         *continueChain_ = gen_.gjmp(*continueChain_);
         expect(TK::Semi, "';'");
     } else if (accept(TK::KwReturn)) {
+        if (accept(TK::Semi)) {
+            if (!curRetType_->isVoid()) error("非 void 函数的 return 语句必须带返回值");
+            gen_.genReturn(false);
+            return;
+        }
         expr();
+        if (curRetType_->isVoid()) error("void 函数不能返回值");
         gen_.genCast(curRetType_);
-        gen_.genReturn();
+        gen_.genReturn(true);
         expect(TK::Semi, "';'");
     } else if (accept(TK::Semi)) {
         // 空语句
@@ -450,16 +533,46 @@ void Parser::postfixExpr() {
             TK op = tok_.kind == TK::Inc ? TK::Plus : TK::Minus;
             next();
             incDec(false, op);
+        } else if (accept(TK::LParen)) {
+            callExpr();
         } else {
             break;
         }
     }
+    if (gen_.vtop().type->isFunc()) error("函数名只能用于调用（暂不支持函数指针）");
+}
+
+// 函数调用 f(a, b)（已吃掉 '('）：依次计算各实参并按形参类型转换，然后 genCall。
+// 没有原型的函数与变参部分的实参，按“默认实参提升”处理（char/short → int）。
+void Parser::callExpr() {
+    TypePtr ft = gen_.vtop().type;
+    if (!ft->isFunc()) error("被调用的对象不是函数");
+    int n = 0;
+    if (!tok_.is(TK::RParen)) {
+        for (;;) {
+            assignExpr();
+            const TypePtr& at = gen_.vtop().type;
+            if (at->isVoid()) error("void 值不能作为实参");
+            if (ft->hasProto && static_cast<size_t>(n) < ft->params.size())
+                gen_.genCast(ft->params[static_cast<size_t>(n)].type);
+            else if (at->isInteger())
+                gen_.genCast(integerPromote(at));
+            ++n;
+            if (!accept(TK::Comma)) break;
+        }
+    }
+    expect(TK::RParen, "')'");
+    size_t np = ft->params.size();
+    if (ft->hasProto && (static_cast<size_t>(n) < np || (static_cast<size_t>(n) > np && !ft->variadic)))
+        error("实参个数不对：需要 " + std::to_string(np) + " 个，实际 " + std::to_string(n) + " 个");
+    gen_.genCall(n, ft->base);
 }
 
 void Parser::pushIdent(const Token& t) {
     Symbol* s = syms_.lookup(t.text);
     if (!s) errorAt(t.loc, "未声明的标识符 '" + t.text + "'");
-    gen_.vpushLocal(s->type, s->offset);
+    if (s->kind == SymKind::Func) gen_.vpushSym(s->type, s->linkSym);
+    else gen_.vpushLocal(s->type, s->offset);
 }
 
 // 整数常量的类型：能放进 int 就是 int，否则依次尝试 unsigned int、long、unsigned long

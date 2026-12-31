@@ -17,7 +17,14 @@ void CodeGen::load(int r, const SValue& v) {
     switch (v.kind) {
     case VKind::Const:
         if (v.lval) errorAt(loc, "内部错误：常量左值");
-        asm_.movImm(r, v.c);
+        if (v.sym >= 0) {
+            // 符号地址：lea r, [rip + sym]，位移由链接器通过 PC32 重定位填写。
+            // rel32 相对于“下一条指令”，而它就在 rel32 字段之后 4 字节，故加数为 -4。
+            size_t p = asm_.leaRip(r);
+            linker_.addReloc(SecKind::Text, p, v.sym, RelType::PC32, v.c - 4);
+        } else {
+            asm_.movImm(r, v.c);
+        }
         break;
     case VKind::Local:
         if (v.lval) asm_.load(r, RBP, static_cast<int32_t>(v.c), size, uns);
@@ -110,12 +117,12 @@ void CodeGen::genOpInt(TK op) {
         // 常量放在右边，便于使用立即数形式（加法、乘法等满足交换律）
         bool commutative = op == TK::Plus || op == TK::Star || op == TK::Amp || op == TK::Or ||
                            op == TK::Xor || op == TK::Eq || op == TK::Ne;
-        if (commutative && vstack_[ia].kind == VKind::Const && !vstack_[ia].lval) {
+        if (commutative && vstack_[ia].kind == VKind::Const && !vstack_[ia].lval && vstack_[ia].sym < 0) {
             vswap();
         }
         int r = gvAt(ia);
         const SValue& b = vstack_[ib];
-        bool imm = b.kind == VKind::Const && !b.lval && b.c >= INT32_MIN && b.c <= INT32_MAX &&
+        bool imm = b.kind == VKind::Const && !b.lval && b.sym < 0 && b.c >= INT32_MIN && b.c <= INT32_MAX &&
                    op != TK::Star;
         int rb = imm ? -1 : gvAt(ib);
         int32_t ic = static_cast<int32_t>(vstack_[ib].c);
@@ -162,7 +169,7 @@ void CodeGen::genOpInt(TK op) {
 // 函数序言与尾声
 // ---------------------------------------------------------------------------
 
-void CodeGen::genProlog() {
+std::vector<int> CodeGen::genProlog(int nparams) {
     inFunction_ = true;
     loc_ = 0;
     retChain_ = 0;
@@ -170,12 +177,98 @@ void CodeGen::genProlog() {
     asm_.movRR(RBP, RSP);
     // 此时还不知道栈帧多大：先写一个占位的 sub rsp, 0，函数结束时再回填（tcc 也是这么做的）
     frameSizePos_ = asm_.subRsp32();
+
+    // 参数的位置。进入函数并 push rbp 之后，栈的布局为：
+    //   [rbp+0]  旧 rbp      [rbp+8]  返回地址      [rbp+16] 起：调用者准备的参数区
+    // Win64：调用者总会预留 4 个 8 字节的“影子空间”（shadow space）给前 4 个寄存器参数，
+    //        所以参数 i 永远位于 rbp+16+8*i，只需把 rcx/rdx/r8/r9 存回影子空间。
+    // System V：前 6 个参数在寄存器中且没有影子空间，需要在栈帧中另分配位置保存；
+    //        第 7 个起位于 rbp+16+8*(i-6)。
+    std::vector<int> offs(static_cast<size_t>(nparams));
+    for (int i = 0; i < nparams; ++i) {
+        if (kWin64) {
+            offs[i] = 16 + 8 * i;
+            if (i < kNumArgRegs) asm_.store(kArgRegs[i], RBP, offs[i], 8);
+        } else if (i < kNumArgRegs) {
+            offs[i] = allocLocal(8, 8);
+            asm_.store(kArgRegs[i], RBP, offs[i], 8);
+        } else {
+            offs[i] = 16 + 8 * (i - kNumArgRegs);
+        }
+    }
+    return offs;
 }
 
-void CodeGen::genReturn() {
-    loadInto(vstack_.size() - 1, RAX);
-    vpop();
+void CodeGen::genReturn(bool hasValue) {
+    if (hasValue) {
+        loadInto(vstack_.size() - 1, RAX);
+        vpop();
+    }
     retChain_ = gjmp(retChain_);
+}
+
+// 函数调用（tcc 的 gfunc_call）。
+//
+// 做法：先在栈上开出“出参区”，把每个实参按 8 字节写到 [rsp + 8*i]，
+// 再把前几个参数从出参区读进参数寄存器，最后 call。
+// 先全部写入内存再读回寄存器，可以避免“装入第 2 个参数时把已装好的第 1 个参数
+// 所在寄存器挤掉”的问题，代码也最简单。
+//
+//   Win64：出参区至少 4 项（影子空间），参数 i 在 [rsp+8*i]，前 4 个再读入 rcx/rdx/r8/r9。
+//   System V：参数 i>=6 在 [rsp+8*(i-6)]；前 6 个临时放在它们之后，再读入 rdi/rsi/rdx/rcx/r8/r9。
+void CodeGen::genCall(int nargs, const TypePtr& retType) {
+    needCode();
+    size_t fi = vstack_.size() - static_cast<size_t>(nargs) - 1;
+    // 我们可分配的寄存器都是“调用者保存”的，被调函数可以随意破坏它们：
+    // 所以值栈中（除了本次调用的函数与实参之外）所有在寄存器中的值都要先溢出。
+    saveRegs(static_cast<size_t>(nargs) + 1);
+
+    int nreg = std::min(nargs, kNumArgRegs);
+    int nstackArgs = nargs - nreg;
+    int slots = kWin64 ? std::max(nargs, 4) : nargs;
+    slots = alignTo(slots, 2); // 保持 rsp 16 字节对齐
+    auto argOffset = [&](int i) {
+        if (kWin64) return 8 * i;
+        return i < kNumArgRegs ? 8 * (nstackArgs + i) : 8 * (i - kNumArgRegs);
+    };
+
+    if (slots) linker_.text.write32(asm_.subRsp32(), static_cast<uint32_t>(8 * slots));
+    for (int i = 0; i < nargs; ++i) {
+        size_t idx = fi + 1 + static_cast<size_t>(i);
+        if (!vstack_[idx].type->isScalar()) errorAt(loc, "暂不支持按值传递该类型的参数");
+        int r = gvAt(idx);
+        asm_.store(r, RSP, argOffset(i), 8);
+        // 值已经写进出参区，释放它占用的寄存器
+        vstack_[idx] = SValue{vstack_[idx].type, VKind::Const};
+    }
+
+    SValue fn = vstack_[fi];
+    bool direct = fn.kind == VKind::Const && !fn.lval && fn.sym >= 0;
+    if (!direct) loadInto(fi, R10); // 间接调用：函数地址放在 r10（不是参数寄存器）
+    for (int i = 0; i < nreg; ++i) asm_.load(kArgRegs[i], RSP, argOffset(i), 8, true);
+    if (!kWin64) asm_.movImm(RAX, 0); // System V 变参函数约定：al = 使用的向量寄存器个数
+    if (direct) {
+        size_t p = asm_.call32();
+        // call 的 rel32 同样相对于下一条指令，加数为 -4（ELF 中的 R_X86_64_PLT32 也是如此）
+        linker_.addReloc(SecKind::Text, p, fn.sym, RelType::PC32, fn.c - 4);
+    } else {
+        asm_.callReg(R10);
+    }
+    if (slots) asm_.aluImm(ALU_ADD, RSP, 8 * slots);
+
+    vstack_.resize(fi);
+    if (retType->isVoid()) {
+        vpushi(0, tyVoid());
+        return;
+    }
+    SValue res;
+    res.type = retType;
+    res.kind = VKind::Reg;
+    res.reg = RAX;
+    vpush(res);
+    // ABI 只保证返回值的低位有效（例如返回 int 时 rax 高 32 位是未定义的），
+    // 而我们要求寄存器中的值总是规范化的 64 位数，所以要扩展一次。
+    if (retType->size < 8) asm_.extend(RAX, retType->size, retType->isUnsigned);
 }
 
 void CodeGen::genEpilog() {

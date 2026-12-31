@@ -13,11 +13,12 @@ inline int runC(const std::string& src, bool fold = true) {
     return c.run();
 }
 
-// 编译应当失败：返回错误信息（不含位置）；若编译成功则返回空串
+// 编译或链接应当失败：返回错误信息（不含位置）；若成功则返回空串
 inline std::string compileError(const std::string& src) {
     try {
         mtcc::Compiler c;
         c.compileString(src, "test.c");
+        c.relocate();
     } catch (const mtcc::CompileError& e) {
         return e.message();
     }

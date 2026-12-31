@@ -42,6 +42,14 @@ void CodeGen::vpushLocal(TypePtr type, int offset) {
     vpush(sv);
 }
 
+void CodeGen::vpushSym(TypePtr type, int sym) {
+    SValue sv;
+    sv.type = std::move(type);
+    sv.kind = VKind::Const;
+    sv.sym = sym;
+    vpush(sv);
+}
+
 // 丢弃一个跳转链值时，链上的跳转仍然存在于代码中，必须把它们回填到当前位置
 // （否则 rel32 里存的是链表指针，会跳到错误的地方）。tcc 的 vpop 也这样做。
 void CodeGen::vpop() {
@@ -64,7 +72,7 @@ void CodeGen::vdup() {
 
 bool CodeGen::vtopIsConst() const {
     const SValue& v = vstack_.back();
-    return v.kind == VKind::Const && !v.lval;
+    return v.kind == VKind::Const && !v.lval && v.sym < 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -246,7 +254,7 @@ int CodeGen::genTest(bool jumpIfFalse, int chain) {
         gsym(t);
         return nt;
     }
-    if (v.kind == VKind::Const && !v.lval) {
+    if (v.kind == VKind::Const && !v.lval && v.sym < 0) {
         bool truth = v.c != 0;
         vstack_.pop_back();
         if (truth != jumpIfFalse) return gjmp(chain); // 条件恒成立：无条件跳转
@@ -300,7 +308,7 @@ void CodeGen::genCast(const TypePtr& t) {
         if (sameType(from, t)) return;
         errorAt(loc, "无法把 '" + typeToString(from) + "' 转换为 '" + typeToString(t) + "'");
     }
-    if (v.kind == VKind::Const && !v.lval) {
+    if (v.kind == VKind::Const && !v.lval && v.sym < 0) {
         v.c = normalizeConst(v.c, t);
         v.type = t;
         return;
@@ -403,7 +411,7 @@ void CodeGen::genOp(TK op) {
     vswap();
 
     if (foldConstants && vstack_[vstack_.size() - 2].kind == VKind::Const &&
-        !vstack_[vstack_.size() - 2].lval && vtopIsConst()) {
+        !vstack_[vstack_.size() - 2].lval && vstack_[vstack_.size() - 2].sym < 0 && vtopIsConst()) {
         foldConst(op);
         return;
     }

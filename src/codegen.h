@@ -47,6 +47,9 @@ struct SValue {
     int reg = -1;
     int64_t c = 0;
     int slot = 0;
+    // >= 0 时表示“链接器符号 sym 的地址 + c”（只与 Const 搭配，tcc 的 VT_CONST|VT_SYM）。
+    // 它的值要到重定位时才知道，所以不能参与常量折叠。
+    int sym = -1;
 };
 
 class CodeGen {
@@ -67,6 +70,7 @@ public:
     void vpush(const SValue& v);
     void vpushi(int64_t v, TypePtr type);        // 压入整数常量
     void vpushLocal(TypePtr type, int offset);   // 压入局部变量（左值）
+    void vpushSym(TypePtr type, int sym);        // 压入链接器符号（函数名）
     void vpop();
     void vswap();
     void vdup();
@@ -118,12 +122,16 @@ public:
     // ------------------------------------------------------------------
     // 函数与语句级代码生成（x86_64_gen.cpp）
     // ------------------------------------------------------------------
-    // 函数序言：push rbp; mov rbp,rsp; sub rsp,N（N 稍后回填）
-    void genProlog();
+    // 函数序言：push rbp; mov rbp,rsp; sub rsp,N（N 稍后回填）。
+    // 同时把寄存器传入的参数保存到栈上，返回每个参数相对 rbp 的偏移。
+    std::vector<int> genProlog(int nparams);
     // 函数尾声：回填所有 return 跳转、恢复栈帧并返回
     void genEpilog();
-    // return 语句：把栈顶（已转换为返回类型）放入 rax 并跳到尾声
-    void genReturn();
+    // return 语句：hasValue 时把栈顶（已转换为返回类型）放入 rax，然后跳到尾声
+    void genReturn(bool hasValue);
+    // 函数调用（tcc 的 gfunc_call）。调用前值栈为 [函数, 实参1, …, 实参n]（实参已转换好类型），
+    // 调用后替换为返回值。
+    void genCall(int nargs, const TypePtr& retType);
     bool inFunction() const { return inFunction_; }
 
     // 在栈帧中分配 size 字节（按 align 对齐），返回相对 rbp 的偏移（负数）
