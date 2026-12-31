@@ -44,6 +44,7 @@ private:
     bool isTypeName() const;
     bool isTypeToken(const Token& t) const;
     TypePtr declSpec(Storage* sc = nullptr);
+    TypePtr structSpec();
     void skipQualifiers();
     TypePtr declarator(TypePtr base, Token* nameTok);
     TypePtr arraySuffix(TypePtr base);

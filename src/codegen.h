@@ -103,6 +103,8 @@ public:
     // 数组类型的值退化为指向首元素的指针（值本身就是地址，只需改类型）
     void decayAt(size_t i);
     void decay() { decayAt(vstack_.size() - 1); }
+    // 访问结构体成员 s.m：栈顶结构体左值变为成员左值
+    void genMember(const Member& m);
     // 栈顶是一个常量吗（不含符号地址、非左值）
     bool vtopIsConst() const;
     // 弹出栈顶，按 8 字节存入栈槽 slot（条件表达式 ?: 用）
@@ -181,6 +183,8 @@ private:
 
     void foldConst(TK op);
     void genOpPtr(TK op);
+    int gvAddr(size_t i);   // 把左值的地址装入寄存器
+    void storeStruct();     // 结构体赋值（vstore 的结构体分支）
     int gjcc(int cc, int chain);
     bool isFlagLike(size_t i) const {
         VKind k = vstack_[i].kind;

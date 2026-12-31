@@ -54,6 +54,7 @@ bool Parser::isTypeToken(const Token& t) const {
     case TK::KwVoid: case TK::KwChar: case TK::KwShort: case TK::KwInt:
     case TK::KwLong: case TK::KwSigned: case TK::KwUnsigned:
     case TK::KwStatic: case TK::KwExtern: case TK::KwConst: case TK::KwVolatile:
+    case TK::KwStruct: case TK::KwUnion:
         return true;
     default:
         return false;
@@ -66,7 +67,8 @@ bool Parser::isTypeToken(const Token& t) const {
 // 存储类（static/extern）由 sc 带回；不允许出现存储类的地方（类型名、参数）传 nullptr。
 // const/volatile 只做语法上的接受：本项目不检查“修改 const 对象”这类错误。
 TypePtr Parser::declSpec(Storage* sc) {
-    int nVoid = 0, nChar = 0, nShort = 0, nInt = 0, nLong = 0, nSigned = 0, nUnsigned = 0;
+    int nVoid = 0, nChar = 0, nShort = 0, nInt = 0, nLong = 0, nSigned = 0, nUnsigned = 0, nStruct = 0;
+    TypePtr structTy;
     SourceLoc start = tok_.loc;
     for (;;) {
         if (accept(TK::KwVoid)) ++nVoid;
@@ -76,6 +78,10 @@ TypePtr Parser::declSpec(Storage* sc) {
         else if (accept(TK::KwLong)) ++nLong;
         else if (accept(TK::KwSigned)) ++nSigned;
         else if (accept(TK::KwUnsigned)) ++nUnsigned;
+        else if (tok_.is(TK::KwStruct) || tok_.is(TK::KwUnion)) {
+            ++nStruct;
+            structTy = structSpec();
+        }
         else if (accept(TK::KwConst) || accept(TK::KwVolatile)) continue;
         else if (tok_.is(TK::KwStatic) || tok_.is(TK::KwExtern)) {
             if (!sc) error("此处不能使用存储类说明符");
@@ -84,9 +90,13 @@ TypePtr Parser::declSpec(Storage* sc) {
             next();
         } else break;
     }
-    int total = nVoid + nChar + nShort + nInt + nLong + nSigned + nUnsigned;
+    int total = nVoid + nChar + nShort + nInt + nLong + nSigned + nUnsigned + nStruct;
     if (total == 0) error("此处需要类型名");
     auto bad = [&]() { errorAt(start, "无效的类型说明符组合"); };
+    if (nStruct) {
+        if (total != 1) bad();
+        return structTy;
+    }
     if (nSigned && nUnsigned) bad();
     if (nSigned > 1 || nUnsigned > 1 || nInt > 1 || nShort > 1 || nChar > 1 || nVoid > 1 || nLong > 2) bad();
     bool uns = nUnsigned > 0;
@@ -107,9 +117,81 @@ TypePtr Parser::declSpec(Storage* sc) {
     return uns ? tyUInt() : tyInt();
 }
 
+// 类型是否“完整”（大小已知，可以定义该类型的变量）
+static bool isComplete(const TypePtr& t) {
+    if (t->isVoid()) return false;
+    if (t->isStructOrUnion()) return t->complete;
+    if (t->isArray()) return t->arrayLen >= 0 && isComplete(t->base);
+    return true;
+}
+
+// struct/union 说明符（tcc 的 struct_decl）：
+//   struct S { 成员... }   定义（若当前作用域已有不完整的 S，就地补全它）
+//   struct S               引用：沿作用域由内向外查找标签，找不到就声明一个不完整类型
+//   struct { ... }         匿名结构体
+// 不完整类型可以被指针引用：struct Node { struct Node *next; } —— 解析成员时 Node 尚不完整，
+// 但指向它的指针大小是已知的；定义结束后同一个 Type 对象被补全，所有指针随之“看到”成员。
+TypePtr Parser::structSpec() {
+    bool isUnion = tok_.is(TK::KwUnion);
+    TypeKind kind = isUnion ? TypeKind::Union : TypeKind::Struct;
+    const char* kw = isUnion ? "union" : "struct";
+    next();
+    std::string tag;
+    SourceLoc tagLoc = tok_.loc;
+    if (tok_.is(TK::Ident)) {
+        tag = tok_.text;
+        next();
+    }
+    auto checkKind = [&](const TypePtr& t) {
+        if (t->kind != kind) errorAt(tagLoc, "'" + tag + "' 被声明为不同种类的标签");
+    };
+    if (!tok_.is(TK::LBrace)) {
+        if (tag.empty()) error(std::string("匿名 ") + kw + " 必须带有成员定义");
+        TypePtr t = syms_.lookupTag(tag);
+        if (t) {
+            checkKind(t);
+            return t;
+        }
+        t = newStructType(isUnion, tag);
+        syms_.declareTag(tag, t);
+        return t;
+    }
+    TypePtr t;
+    if (!tag.empty()) {
+        t = syms_.lookupTagCurrent(tag);
+        if (t) {
+            checkKind(t);
+            if (t->complete) errorAt(tagLoc, std::string(kw) + " '" + tag + "' 重复定义");
+        }
+    }
+    if (!t) {
+        t = newStructType(isUnion, tag);
+        if (!tag.empty()) syms_.declareTag(tag, t);
+    }
+    next(); // '{'
+    std::vector<Member> members;
+    while (!accept(TK::RBrace)) {
+        if (tok_.is(TK::Eof)) error(std::string(kw) + " 定义没有结束，缺少 '}'");
+        TypePtr base = declSpec();
+        for (;;) {
+            Token nameTok;
+            TypePtr mt = declarator(base, &nameTok);
+            if (!isComplete(mt)) errorAt(nameTok.loc, "成员 '" + nameTok.text + "' 的类型不完整");
+            for (const Member& m : members)
+                if (m.name == nameTok.text) errorAt(nameTok.loc, "成员 '" + nameTok.text + "' 重复");
+            members.push_back(Member{nameTok.text, mt, 0});
+            if (!accept(TK::Comma)) break;
+        }
+        expect(TK::Semi, "';'");
+    }
+    layoutStruct(*t, std::move(members));
+    return t;
+}
+
 Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
     if (type->isVoid()) errorAt(loc, "变量 '" + name + "' 不能是 void 类型");
     if (type->isArray() && type->arrayLen < 0) errorAt(loc, "数组 '" + name + "' 的长度未知");
+    if (!isComplete(type)) errorAt(loc, "变量 '" + name + "' 的类型 '" + typeToString(type) + "' 不完整");
     Symbol s;
     s.name = name;
     s.kind = SymKind::Var;
@@ -158,6 +240,7 @@ TypePtr Parser::arraySuffix(TypePtr base) {
     TypePtr elem = arraySuffix(base);
     if (elem->isVoid()) error("不能声明 void 数组");
     if (elem->isArray() && elem->arrayLen < 0) error("多维数组只有第一维可以省略长度");
+    if (elem->isStructOrUnion() && !elem->complete) error("数组元素的类型 '" + typeToString(elem) + "' 不完整");
     return arrayOf(elem, len);
 }
 
@@ -214,8 +297,9 @@ void Parser::localDeclaration() {
             if (hasInit && ty->isArray() && ty->arrayLen < 0) ty = arrayOf(ty->base, static_cast<int>(countArrayInit(ty)));
             Symbol* sym = declareLocal(nameTok.text, ty, nameTok.loc);
             if (hasInit) {
-                // 数组先整体清零，再写入给出的元素（未给出的元素保持为 0）
-                if (ty->isArray()) gen_.genZeroLocal(sym->offset, ty->size);
+                // 数组/结构体先整体清零，再写入给出的元素（未给出的元素保持为 0）
+                if (ty->isArray() || (ty->isStructOrUnion() && tok_.is(TK::LBrace)))
+                    gen_.genZeroLocal(sym->offset, ty->size);
                 initializer(sym->type, InitDst{false, sym->offset});
             }
         }
@@ -309,6 +393,30 @@ void Parser::initializer(const TypePtr& ty, const InitDst& d) {
         expect(TK::RBrace, "'}'");
         return;
     }
+    if (ty->isStructOrUnion()) {
+        if (!tok_.is(TK::LBrace)) {
+            // 用另一个结构体初始化：struct P q = p;（就是一次结构体赋值）
+            if (d.data) error("全局/静态结构体只能用 {...} 初始化");
+            gen_.vpushLocal(ty, static_cast<int>(d.off));
+            assignExpr();
+            gen_.vstore();
+            gen_.vpop();
+            return;
+        }
+        next();
+        // 按成员顺序初始化；联合体只初始化第一个成员
+        size_t n = ty->kind == TypeKind::Union ? 1 : ty->members.size();
+        size_t i = 0;
+        while (!tok_.is(TK::RBrace)) {
+            if (i >= n) error("初始化值太多");
+            const Member& m = ty->members[i];
+            initializer(m.type, InitDst{d.data, d.off + m.offset});
+            ++i;
+            if (!accept(TK::Comma)) break;
+        }
+        expect(TK::RBrace, "'}'");
+        return;
+    }
     if (accept(TK::LBrace)) { // 标量也可以加花括号：int x = {1};
         initializer(ty, d);
         accept(TK::Comma);
@@ -344,6 +452,7 @@ void Parser::defineData(Symbol* s, bool hasInit) {
     if (hasInit && s->initialized) error("变量 '" + s->name + "' 重复初始化");
     if (hasInit && s->type->isArray() && s->type->arrayLen < 0) s->type = arrayOf(s->type->base, static_cast<int>(countArrayInit(s->type)));
     if (s->type->isArray() && s->type->arrayLen < 0) error("数组 '" + s->name + "' 的长度未知");
+    if (!isComplete(s->type)) error("变量 '" + s->name + "' 的类型 '" + typeToString(s->type) + "' 不完整");
     if (!s->defined) {
         // 链接器符号是多个翻译单元共享的：已被别的翻译单元定义过就是重复定义
         if (lk.symbol(s->linkSym).sec != SecKind::Undef) error("变量 '" + s->name + "' 重复定义");
@@ -432,6 +541,7 @@ void Parser::parseTranslationUnit() {
 // 参数列表（已吃掉 '('）：( )、(void)、(int a, int b)、(int fmt, ...)
 // 返回函数类型，参数名放入 names（未命名参数为空串）
 TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* names) {
+    if (retType->isStructOrUnion()) error("暂不支持返回结构体的函数（请改用指针）");
     std::vector<Param> params;
     bool variadic = false;
     if (accept(TK::RParen)) return funcType(retType, {}, false, false); // int f()：参数未知
@@ -455,6 +565,7 @@ TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* name
         pt = arraySuffix(pt);
         // 数组形参实际上是指针：int f(int a[]) 等价于 int f(int *a)
         if (pt->isArray()) pt = pointerTo(pt->base);
+        if (pt->isStructOrUnion()) errorAt(ploc, "暂不支持按值传递结构体参数（请改用指针）");
         if (pt->isVoid()) {
             // (void) 表示没有参数
             if (params.empty() && pname.empty() && tok_.is(TK::RParen)) break;
@@ -905,6 +1016,7 @@ void Parser::sizeofExpr() {
     }
     if (ty->isVoid() || ty->isFunc()) error("不能对 '" + typeToString(ty) + "' 求 sizeof");
     if (ty->isArray() && ty->arrayLen < 0) error("不能对长度未知的数组求 sizeof");
+    if (ty->isStructOrUnion() && !ty->complete) error("不能对不完整类型 '" + typeToString(ty) + "' 求 sizeof");
     gen_.vpushi(ty->size, tyULong());
 }
 
@@ -945,6 +1057,26 @@ void Parser::postfixExpr() {
             expect(TK::RBracket, "']'");
             gen_.genOp(TK::Plus);
             gen_.genDeref();
+        } else if (tok_.is(TK::Dot) || tok_.is(TK::Arrow)) {
+            // p->m 就是 (*p).m
+            bool arrow = tok_.is(TK::Arrow);
+            next();
+            if (arrow) {
+                gen_.decay();
+                const TypePtr& pt = gen_.vtop().type;
+                if (!pt->isPtr() || !pt->base->isStructOrUnion())
+                    error("'->' 的左边必须是结构体或联合体指针，而不是 '" + typeToString(pt) + "'");
+                gen_.genDeref();
+            }
+            TypePtr st = gen_.vtop().type;
+            if (!st->isStructOrUnion()) error("'.' 的左边必须是结构体或联合体，而不是 '" + typeToString(st) + "'");
+            if (!st->complete) error("不完整类型 '" + typeToString(st) + "' 没有成员");
+            if (!tok_.is(TK::Ident)) error("此处需要成员名");
+            const Member* m = st->findMember(tok_.text);
+            if (!m) error("'" + typeToString(st) + "' 没有名为 '" + tok_.text + "' 的成员");
+            Member mem = *m;
+            next();
+            gen_.genMember(mem);
         } else {
             break;
         }

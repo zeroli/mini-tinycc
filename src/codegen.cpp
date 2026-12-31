@@ -357,6 +357,10 @@ void CodeGen::vstore() {
     size_t id = vstack_.size() - 2;
     if (!vstack_[id].lval) errorAt(loc, "赋值号左边不是左值");
     TypePtr dt = vstack_[id].type;
+    if (dt->isStructOrUnion()) {
+        storeStruct();
+        return;
+    }
     genCast(dt);  // 先把右值转换为左值的类型
     int r = gv(); // 右值装入寄存器
     store(r, vstack_[id]);
@@ -565,6 +569,74 @@ void CodeGen::genDeref() {
     nv.lval = true;
     // 数组左值的“值”就是它的地址
     if (bt->isArray()) nv.lval = false;
+}
+
+// ---------------------------------------------------------------------------
+// 结构体
+// ---------------------------------------------------------------------------
+
+// 把第 i 项（一个左值）的地址装入寄存器，返回寄存器号。该项变为“地址值”。
+int CodeGen::gvAddr(size_t i) {
+    if (vstack_[i].kind == VKind::LLocal) {
+        int r = getReg();
+        SValue& v = vstack_[i];
+        asm_.load(r, RBP, v.slot, 8, true);
+        v.kind = VKind::Reg;
+        v.reg = r;
+    }
+    SValue& v = vstack_[i];
+    v.lval = false;
+    v.type = pointerTo(v.type); // 以指针类型装入（gvAt 不接受结构体类型）
+    return gvAt(i);
+}
+
+// s.m（tcc 中 unary() 的 '.' 分支）：成员的地址 = 结构体地址 + 成员偏移。
+// 结构体左值的三种地址形式 rbp+c、reg+c、sym+c 都只需把偏移加到 c 上 ——
+// 访问成员通常不需要生成任何指令，偏移最终会编码进 mov 的位移字段。
+void CodeGen::genMember(const Member& m) {
+    SValue& v = vtop();
+    if (!v.lval) errorAt(loc, "暂不支持访问非左值结构体的成员");
+    if (v.kind == VKind::LLocal) {
+        int r = getReg();
+        SValue& nv = vtop();
+        asm_.load(r, RBP, nv.slot, 8, true);
+        nv.kind = VKind::Reg;
+        nv.reg = r;
+    }
+    SValue& nv = vtop();
+    nv.c += m.offset;
+    nv.type = m.type;
+    if (m.type->isArray()) { // 数组成员的“值”是它的地址
+        nv.lval = false;
+        if (nv.kind == VKind::Reg && nv.c != 0) gv();
+    }
+}
+
+// 结构体赋值 a = b：按 8/4/2/1 字节分块，经一个临时寄存器从源地址拷贝到目标地址。
+// （tcc 在结构体较大时调用 memmove，这里总是内联展开。）
+// 结果是目标左值本身，所以 a = b = c 也能工作。
+void CodeGen::storeStruct() {
+    size_t id = vstack_.size() - 2, is = vstack_.size() - 1;
+    TypePtr dt = vstack_[id].type;
+    if (!sameType(dt, vstack_[is].type))
+        errorAt(loc, "无法把 '" + typeToString(vstack_[is].type) + "' 赋值给 '" + typeToString(dt) + "'");
+    if (!vstack_[is].lval) errorAt(loc, "暂不支持非左值的结构体");
+    needCode();
+    saveRegs(2); // 保证下面有足够的空闲寄存器，三个寄存器互不挤占
+    int rs = gvAddr(is);
+    int rd = gvAddr(id);
+    int rt = getReg();
+    int size = dt->size, off = 0;
+    for (int n : {8, 4, 2, 1}) {
+        for (; off + n <= size; off += n) {
+            asm_.load(rt, rs, off, n, true);
+            asm_.store(rt, rd, off, n);
+        }
+    }
+    vstack_.pop_back();
+    SValue& res = vtop(); // 目标地址在寄存器 rd 中
+    res.type = dt;
+    res.lval = true;
 }
 
 CodeGen::Snapshot CodeGen::snapshot() const {
