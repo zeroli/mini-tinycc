@@ -9,8 +9,19 @@ Parser::Parser(TokenSource& src, CodeGen& gen) : src_(src), gen_(gen) { next(); 
 // ---------------------------------------------------------------------------
 
 void Parser::next() {
-    tok_ = src_.next();
+    if (!ahead_.empty()) {
+        tok_ = ahead_.front();
+        ahead_.erase(ahead_.begin());
+    } else {
+        tok_ = src_.next();
+    }
     gen_.loc = tok_.loc;
+}
+
+// 向前看一个 token 而不消耗它（区分 (类型)x 与 (表达式) 时需要）
+const Token& Parser::peek() {
+    if (ahead_.empty()) ahead_.push_back(src_.next());
+    return ahead_.front();
 }
 
 bool Parser::accept(TK k) {
@@ -31,12 +42,55 @@ void Parser::error(const std::string& msg) { errorAt(tok_.loc, msg); }
 // 声明
 // ---------------------------------------------------------------------------
 
-bool Parser::isTypeName() const { return tok_.is(TK::KwInt) || tok_.is(TK::KwVoid); }
+bool Parser::isTypeName() const { return isTypeToken(tok_); }
 
+bool Parser::isTypeToken(const Token& t) const {
+    switch (t.kind) {
+    case TK::KwVoid: case TK::KwChar: case TK::KwShort: case TK::KwInt:
+    case TK::KwLong: case TK::KwSigned: case TK::KwUnsigned:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// 声明说明符（tcc 的 parse_btype）。C 允许关键字以任意顺序组合：
+//   unsigned long int、long unsigned、short、signed char、long long……
+// 先统计每个关键字出现的次数，最后再确定类型。
 TypePtr Parser::declSpec() {
-    if (accept(TK::KwInt)) return tyInt();
-    if (accept(TK::KwVoid)) return tyVoid();
-    error("此处需要类型名");
+    int nVoid = 0, nChar = 0, nShort = 0, nInt = 0, nLong = 0, nSigned = 0, nUnsigned = 0;
+    SourceLoc start = tok_.loc;
+    for (;;) {
+        if (accept(TK::KwVoid)) ++nVoid;
+        else if (accept(TK::KwChar)) ++nChar;
+        else if (accept(TK::KwShort)) ++nShort;
+        else if (accept(TK::KwInt)) ++nInt;
+        else if (accept(TK::KwLong)) ++nLong;
+        else if (accept(TK::KwSigned)) ++nSigned;
+        else if (accept(TK::KwUnsigned)) ++nUnsigned;
+        else break;
+    }
+    int total = nVoid + nChar + nShort + nInt + nLong + nSigned + nUnsigned;
+    if (total == 0) error("此处需要类型名");
+    auto bad = [&]() { errorAt(start, "无效的类型说明符组合"); };
+    if (nSigned && nUnsigned) bad();
+    if (nSigned > 1 || nUnsigned > 1 || nInt > 1 || nShort > 1 || nChar > 1 || nVoid > 1 || nLong > 2) bad();
+    bool uns = nUnsigned > 0;
+    if (nVoid) {
+        if (total != 1) bad();
+        return tyVoid();
+    }
+    if (nChar) {
+        if (nShort || nInt || nLong) bad();
+        return uns ? tyUChar() : tyChar(); // 普通 char 在 x86 上是有符号的
+    }
+    if (nShort) {
+        if (nLong) bad();
+        return uns ? tyUShort() : tyShort();
+    }
+    // long 与 long long 在 LP64/我们的实现中都是 64 位
+    if (nLong) return uns ? tyULong() : tyLong();
+    return uns ? tyUInt() : tyInt();
 }
 
 Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
@@ -539,6 +593,23 @@ void Parser::binaryExpr(int minPrec) {
 }
 
 void Parser::unaryExpr() {
+    if (tok_.is(TK::LParen) && isTypeToken(peek())) {
+        // 类型转换 (类型名) 表达式
+        next();
+        TypePtr ty = typeName();
+        expect(TK::RParen, "')'");
+        unaryExpr();
+        if (ty->isArray() || ty->isFunc()) error("不能转换为数组或函数类型");
+        if (ty->isVoid()) { // (void)x：丢弃值
+            gen_.vpop();
+            gen_.vpushi(0, tyVoid());
+            return;
+        }
+        gen_.genCast(ty);
+        // 转换的结果不是左值：(int)x = 1 是非法的
+        if (gen_.vtop().lval) gen_.gv();
+        return;
+    }
     if (accept(TK::Plus)) {
         unaryExpr();
         gen_.genCast(integerPromote(gen_.vtop().type));

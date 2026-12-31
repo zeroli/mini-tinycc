@@ -27,12 +27,14 @@ public:
 private:
     // ---- token 处理 ----
     void next();
+    const Token& peek();
     bool accept(TK k);
     void expect(TK k, const char* what);
     [[noreturn]] void error(const std::string& msg);
 
     // ---- 声明 ----
     bool isTypeName() const;
+    bool isTypeToken(const Token& t) const;
     TypePtr declSpec();
     TypePtr declarator(TypePtr base, Token* nameTok);
     TypePtr arraySuffix(TypePtr base);
@@ -73,6 +75,7 @@ private:
 
     TokenSource& src_;
     Token tok_;
+    std::vector<Token> ahead_; // 向前看缓冲区
     CodeGen& gen_;
     SymbolTable syms_;
     TypePtr curRetType_; // 当前函数的返回类型
