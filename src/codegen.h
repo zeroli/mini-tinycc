@@ -71,6 +71,8 @@ public:
     void vpushi(int64_t v, TypePtr type);        // 压入整数常量
     void vpushLocal(TypePtr type, int offset);   // 压入局部变量（左值）
     void vpushSym(TypePtr type, int sym);        // 压入链接器符号（函数名）
+    void vpushGlobal(TypePtr type, int sym);     // 压入全局变量（Const+sym 左值：地址在 sym）
+    void genZeroLocal(int off, int size);        // 把一段局部变量区清零
     void vpop();
     void vswap();
     void vdup();
@@ -154,6 +156,7 @@ public:
     // ------------------------------------------------------------------
     struct Snapshot {
         size_t textSize = 0;
+        size_t dataSize = 0;
         size_t nrelocs = 0;
         std::vector<SValue> vstack;
         bool inFunction = false;

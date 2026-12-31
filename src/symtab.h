@@ -36,7 +36,8 @@ struct Symbol {
     int offset = 0;        // 局部变量：相对 rbp 的偏移
     int linkSym = -1;      // 全局变量/函数：在链接器符号表中的编号
     int64_t value = 0;     // 枚举常量的值
-    bool defined = false;  // 函数已有函数体 / 全局变量已有定义
+    bool defined = false;  // 函数已有函数体 / 全局变量已分配存储
+    bool initialized = false; // 全局/静态变量已有初始化值（不允许初始化两次）
 };
 
 class SymbolTable {

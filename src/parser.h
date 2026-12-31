@@ -28,23 +28,39 @@ private:
     // ---- token 处理 ----
     void next();
     const Token& peek();
+    const Token& peekAt(size_t n); // 向前看第 n+1 个 token
     bool accept(TK k);
     void expect(TK k, const char* what);
     [[noreturn]] void error(const std::string& msg);
 
     // ---- 声明 ----
+    // 存储类说明符
+    enum class Storage { None, Static, Extern };
+    // 初始化的目标：data 段中的偏移（全局/静态变量），或相对 rbp 的偏移（局部变量）
+    struct InitDst {
+        bool data;
+        int64_t off;
+    };
     bool isTypeName() const;
     bool isTypeToken(const Token& t) const;
-    TypePtr declSpec();
+    TypePtr declSpec(Storage* sc = nullptr);
+    void skipQualifiers();
     TypePtr declarator(TypePtr base, Token* nameTok);
     TypePtr arraySuffix(TypePtr base);
     TypePtr typeName();
     int64_t constExpr();
     TypePtr paramList(const TypePtr& retType, std::vector<std::string>* names);
-    Symbol* declareFunction(const Token& nameTok, const TypePtr& ft);
+    Symbol* declareFunction(const Token& nameTok, const TypePtr& ft, bool isStatic);
     void funcDefinition(Symbol* fs, const std::vector<std::string>& names);
+    void globalVariable(const Token& nameTok, TypePtr ty, Storage sc);
+    void defineData(Symbol* s, bool hasInit);
     void localDeclaration();
     Symbol* declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc);
+    // 初始化器（tcc 的 decl_initializer）
+    void initializer(const TypePtr& ty, const InitDst& d);
+    void initConst(const TypePtr& ty, const InitDst& d, int64_t v);
+    int64_t countArrayInit(const TypePtr& ty);
+    std::string stringLiteral();
 
     // ---- 语句 ----
     void block();

@@ -50,6 +50,27 @@ void CodeGen::vpushSym(TypePtr type, int sym) {
     vpush(sv);
 }
 
+void CodeGen::vpushGlobal(TypePtr type, int sym) {
+    SValue sv;
+    sv.type = std::move(type);
+    sv.kind = VKind::Const;
+    sv.sym = sym;
+    // 数组的“值”就是它的地址，不是左值（与局部数组一致）
+    sv.lval = !sv.type->isArray();
+    vpush(sv);
+}
+
+// 把局部变量区 [rbp+off, rbp+off+size) 清零（带初始化列表的局部数组先整体清零，
+// 再逐个写入给出的元素；tcc 在这里调用 memset）
+void CodeGen::genZeroLocal(int off, int size) {
+    needCode();
+    int r = getReg();
+    asm_.movImm(r, 0);
+    int i = 0;
+    for (int n : {8, 4, 2, 1})
+        for (; i + n <= size; i += n) asm_.store(r, RBP, off + i, n);
+}
+
 // 丢弃一个跳转链值时，链上的跳转仍然存在于代码中，必须把它们回填到当前位置
 // （否则 rel32 里存的是链表指针，会跳到错误的地方）。tcc 的 vpop 也这样做。
 void CodeGen::vpop() {
@@ -549,6 +570,7 @@ void CodeGen::genDeref() {
 CodeGen::Snapshot CodeGen::snapshot() const {
     Snapshot s;
     s.textSize = linker_.text.size();
+    s.dataSize = linker_.data.size();
     s.nrelocs = linker_.relocs().size();
     s.vstack = vstack_;
     s.inFunction = inFunction_;
@@ -558,6 +580,7 @@ CodeGen::Snapshot CodeGen::snapshot() const {
 
 void CodeGen::restore(const Snapshot& s) {
     linker_.text.resize(s.textSize);
+    linker_.data.resize(s.dataSize);
     linker_.truncateRelocs(s.nrelocs);
     vstack_ = s.vstack;
     inFunction_ = s.inFunction;

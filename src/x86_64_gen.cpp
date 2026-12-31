@@ -16,8 +16,12 @@ void CodeGen::load(int r, const SValue& v) {
     bool uns = t->isUnsigned;
     switch (v.kind) {
     case VKind::Const:
-        if (v.lval) errorAt(loc, "内部错误：常量左值");
-        if (v.sym >= 0) {
+        if (v.lval) {
+            // 全局变量：mov r, [rip + sym]。与 lea 一样，disp32 是指令的最后 4 字节，加数为 c-4
+            if (v.sym < 0) errorAt(loc, "内部错误：常量左值");
+            asm_.load(r, RIP, 0, size, uns);
+            linker_.addReloc(SecKind::Text, asm_.ripDispPos(), v.sym, RelType::PC32, v.c - 4);
+        } else if (v.sym >= 0) {
             // 符号地址：lea r, [rip + sym]，位移由链接器通过 PC32 重定位填写。
             // rel32 相对于“下一条指令”，而它就在 rel32 字段之后 4 字节，故加数为 -4。
             size_t p = asm_.leaRip(r);
@@ -70,7 +74,11 @@ void CodeGen::store(int r, const SValue& v) {
         asm_.store(r, ra, disp, size);
         break;
     }
-    case VKind::Const: errorAt(loc, "内部错误：不能存入常量");
+    case VKind::Const:
+        if (v.sym < 0) errorAt(loc, "内部错误：不能存入常量");
+        asm_.store(r, RIP, 0, size); // 全局变量：mov [rip + sym], r
+        linker_.addReloc(SecKind::Text, asm_.ripDispPos(), v.sym, RelType::PC32, v.c - 4);
+        break;
     default: errorAt(loc, "内部错误：非法的左值");
     }
 }

@@ -2,7 +2,7 @@
 //
 // tcc 的 tccelf.c 维护 ELF 风格的符号表（symtab_section）与段；
 // tccrun.c 的 tcc_relocate() 把段装入内存并完成重定位。
-// 本步只实现最基本的部分：text 段 + 符号定义 + 把代码拷进可执行内存。
+// 支持 text/data 两个段、全局/局部符号，以及 PC32/Abs64 两种重定位。
 #pragma once
 
 #include <string>
@@ -14,7 +14,9 @@
 
 namespace mtcc {
 
-enum class SecKind { Undef, Text };
+// Data：已初始化（以及零初始化）的全局数据。tcc 还单独有 bss 段存放零初始化数据，
+// 以节省可执行文件体积；我们直接在内存中运行，没有这个必要，统一放进 data。
+enum class SecKind { Undef, Text, Data };
 
 // 重定位类型（对应 ELF 的 R_X86_64_PC32 / R_X86_64_64）
 enum class RelType {
@@ -42,9 +44,14 @@ public:
     Linker();
 
     Section text{".text"};
+    Section data{".data"};
+    Section& section(SecKind k) { return k == SecKind::Data ? data : text; }
 
     // 查找符号，不存在则创建一个“未定义”符号，返回编号
     int addSymbol(const std::string& name);
+    // 创建一个不参与按名查找的“局部”符号（tcc 中的 STB_LOCAL 符号）：
+    // 字符串字面量、static 变量/函数都用它，不同翻译单元中的同名 static 互不冲突
+    int addLocalSymbol(const std::string& name);
     int findSymbol(const std::string& name) const;
     void defineSymbol(int idx, SecKind sec, size_t offset);
     const LinkSymbol& symbol(int idx) const { return syms_[idx]; }
@@ -62,10 +69,13 @@ public:
     void* symbolAddress(const std::string& name) const;
 
 private:
+    size_t sectionBase(SecKind k) const { return k == SecKind::Data ? dataBase_ : 0; }
+
     std::vector<LinkSymbol> syms_;
     std::vector<Reloc> relocs_;
     std::unordered_map<std::string, int> index_;
     ExecMemory mem_;
+    size_t dataBase_ = 0; // data 段在装入内存中的偏移（紧跟在 text 之后）
     bool relocated_ = false;
 };
 

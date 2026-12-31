@@ -19,9 +19,14 @@ void Parser::next() {
 }
 
 // 向前看一个 token 而不消耗它（区分 (类型)x 与 (表达式) 时需要）
-const Token& Parser::peek() {
-    if (ahead_.empty()) ahead_.push_back(src_.next());
-    return ahead_.front();
+const Token& Parser::peek() { return peekAt(0); }
+
+const Token& Parser::peekAt(size_t n) {
+    while (ahead_.size() <= n) {
+        if (!ahead_.empty() && ahead_.back().is(TK::Eof)) return ahead_.back();
+        ahead_.push_back(src_.next());
+    }
+    return ahead_[n];
 }
 
 bool Parser::accept(TK k) {
@@ -48,6 +53,7 @@ bool Parser::isTypeToken(const Token& t) const {
     switch (t.kind) {
     case TK::KwVoid: case TK::KwChar: case TK::KwShort: case TK::KwInt:
     case TK::KwLong: case TK::KwSigned: case TK::KwUnsigned:
+    case TK::KwStatic: case TK::KwExtern: case TK::KwConst: case TK::KwVolatile:
         return true;
     default:
         return false;
@@ -57,7 +63,9 @@ bool Parser::isTypeToken(const Token& t) const {
 // 声明说明符（tcc 的 parse_btype）。C 允许关键字以任意顺序组合：
 //   unsigned long int、long unsigned、short、signed char、long long……
 // 先统计每个关键字出现的次数，最后再确定类型。
-TypePtr Parser::declSpec() {
+// 存储类（static/extern）由 sc 带回；不允许出现存储类的地方（类型名、参数）传 nullptr。
+// const/volatile 只做语法上的接受：本项目不检查“修改 const 对象”这类错误。
+TypePtr Parser::declSpec(Storage* sc) {
     int nVoid = 0, nChar = 0, nShort = 0, nInt = 0, nLong = 0, nSigned = 0, nUnsigned = 0;
     SourceLoc start = tok_.loc;
     for (;;) {
@@ -68,7 +76,13 @@ TypePtr Parser::declSpec() {
         else if (accept(TK::KwLong)) ++nLong;
         else if (accept(TK::KwSigned)) ++nSigned;
         else if (accept(TK::KwUnsigned)) ++nUnsigned;
-        else break;
+        else if (accept(TK::KwConst) || accept(TK::KwVolatile)) continue;
+        else if (tok_.is(TK::KwStatic) || tok_.is(TK::KwExtern)) {
+            if (!sc) error("此处不能使用存储类说明符");
+            if (*sc != Storage::None) error("存储类说明符重复");
+            *sc = tok_.is(TK::KwStatic) ? Storage::Static : Storage::Extern;
+            next();
+        } else break;
     }
     int total = nVoid + nChar + nShort + nInt + nLong + nSigned + nUnsigned;
     if (total == 0) error("此处需要类型名");
@@ -107,6 +121,11 @@ Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const
     return p;
 }
 
+void Parser::skipQualifiers() {
+    while (accept(TK::KwConst) || accept(TK::KwVolatile)) {
+    }
+}
+
 // 声明符（tcc 的 type_decl）：在基本类型之上叠加 '*' 与 '[N]'。
 //   int *p        → 指向 int 的指针
 //   int a[2][3]   → 2 个元素的数组，每个元素是 int[3]
@@ -114,7 +133,10 @@ Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const
 // nameTok 为空表示“抽象声明符”（类型名中没有变量名，如 sizeof(int*)）。
 // 本项目不支持带括号的声明符（如函数指针 int (*f)(int)）。
 TypePtr Parser::declarator(TypePtr base, Token* nameTok) {
-    while (accept(TK::Star)) base = pointerTo(base);
+    while (accept(TK::Star)) {
+        base = pointerTo(base);
+        skipQualifiers(); // char *const p
+    }
     if (nameTok) {
         if (!tok_.is(TK::Ident)) error("此处需要标识符");
         *nameTok = tok_;
@@ -158,44 +180,252 @@ int64_t Parser::constExpr() {
     return v;
 }
 
-// 局部变量声明：int a, *p, arr[10], b = 1;
+// 局部变量声明：int a, *p, arr[10], b = 1, c[] = {1, 2};
+// 也支持 static（存储在 data 段，只初始化一次）与 extern（引用全局变量）。
 void Parser::localDeclaration() {
-    TypePtr base = declSpec();
+    Storage sc = Storage::None;
+    TypePtr base = declSpec(&sc);
+    if (accept(TK::Semi)) return;
     for (;;) {
         Token nameTok;
         TypePtr ty = declarator(base, &nameTok);
-        Symbol* sym = declareLocal(nameTok.text, ty, nameTok.loc);
-        if (accept(TK::Assign)) {
-            if (sym->type->isArray()) error("暂不支持数组的初始化");
-            // 初始化就是一次普通的赋值：压入变量，计算右值，vstore
-            gen_.vpushLocal(sym->type, sym->offset);
-            assignExpr();
-            gen_.vstore();
-            gen_.vpop();
+        if (sc != Storage::None) {
+            // static 局部变量：生命周期是整个程序，只是名字的作用域在块内。
+            // 链接器层面它就是一个局部（不导出）的全局变量。
+            if (ty->isVoid()) errorAt(nameTok.loc, "变量 '" + nameTok.text + "' 不能是 void 类型");
+            Symbol ns;
+            ns.name = nameTok.text;
+            ns.kind = SymKind::Var;
+            ns.type = ty;
+            ns.loc = nameTok.loc;
+            ns.isGlobal = true;
+            Linker& lk = gen_.linker();
+            ns.linkSym = sc == Storage::Static ? lk.addLocalSymbol(nameTok.text) : lk.addSymbol(nameTok.text);
+            Symbol* p = syms_.declare(ns);
+            if (!p) errorAt(nameTok.loc, "变量 '" + nameTok.text + "' 重复定义");
+            bool hasInit = accept(TK::Assign);
+            if (sc == Storage::Extern) {
+                if (hasInit) errorAt(nameTok.loc, "块内的 extern 声明不能带初始化值");
+            } else {
+                defineData(p, hasInit);
+            }
+        } else {
+            bool hasInit = accept(TK::Assign);
+            if (hasInit && ty->isArray() && ty->arrayLen < 0) ty = arrayOf(ty->base, static_cast<int>(countArrayInit(ty)));
+            Symbol* sym = declareLocal(nameTok.text, ty, nameTok.loc);
+            if (hasInit) {
+                // 数组先整体清零，再写入给出的元素（未给出的元素保持为 0）
+                if (ty->isArray()) gen_.genZeroLocal(sym->offset, ty->size);
+                initializer(sym->type, InitDst{false, sym->offset});
+            }
         }
         if (!accept(TK::Comma)) break;
     }
     expect(TK::Semi, "';'");
 }
 
+// ---------------------------------------------------------------------------
+// 初始化器
+// ---------------------------------------------------------------------------
+
+// 相邻的字符串字面量在编译期拼接："ab" "cd" 等价于 "abcd"
+std::string Parser::stringLiteral() {
+    std::string s;
+    while (tok_.is(TK::String)) {
+        s += tok_.sval;
+        next();
+    }
+    return s;
+}
+
+// 长度未写出的数组 int a[] = {...} / char s[] = "..."：需要先知道元素个数才能分配存储。
+// tcc 在这里会先“试分析”一遍初始化器；我们利用向前看缓冲区数一数顶层的元素个数，
+// 不消耗任何 token。
+int64_t Parser::countArrayInit(const TypePtr& ty) {
+    const TypePtr& et = ty->base;
+    if (et->isInteger() && et->size == 1 && tok_.is(TK::String)) {
+        int64_t n = static_cast<int64_t>(tok_.sval.size());
+        for (size_t i = 0; peekAt(i).is(TK::String); ++i) n += static_cast<int64_t>(peekAt(i).sval.size());
+        return n + 1; // 结尾的 '\0'
+    }
+    if (!tok_.is(TK::LBrace)) error("数组的初始化值需要用 '{' 括起来");
+    int depth = 1;
+    int64_t n = 0;
+    bool expectElem = true;
+    for (size_t i = 0;; ++i) {
+        TK k = peekAt(i).kind;
+        if (k == TK::Eof) error("初始化列表没有结束，缺少 '}'");
+        if (depth == 1 && expectElem && k != TK::RBrace) {
+            ++n;
+            expectElem = false;
+        }
+        if (k == TK::LBrace || k == TK::LParen || k == TK::LBracket) {
+            ++depth;
+        } else if (k == TK::RBrace || k == TK::RParen || k == TK::RBracket) {
+            if (--depth == 0) break;
+        } else if (k == TK::Comma && depth == 1) {
+            expectElem = true;
+        }
+    }
+    return n;
+}
+
+// 把常量 v 作为类型 ty 的值写到初始化目标处
+void Parser::initConst(const TypePtr& ty, const InitDst& d, int64_t v) {
+    if (d.data) {
+        gen_.linker().data.writeBytes(static_cast<size_t>(d.off), &v, static_cast<size_t>(ty->size));
+    } else {
+        gen_.vpushLocal(ty, static_cast<int>(d.off));
+        gen_.vpushi(v, tyInt());
+        gen_.vstore();
+        gen_.vpop();
+    }
+}
+
+// 初始化器（tcc 的 decl_initializer）。数组递归处理每个元素，标量计算一个表达式。
+//   局部变量：每个标量元素就是一次普通的赋值（生成 mov 指令）；
+//   全局/静态变量：值必须在编译期确定，直接写进 data 段的字节里 ——
+//   如果值是“符号地址 + 常量”（如 &x、arr + 2、"abc"），就在 data 段记一条 Abs64 重定位，
+//   由链接器在装入时填写真实地址。
+void Parser::initializer(const TypePtr& ty, const InitDst& d) {
+    if (ty->isArray()) {
+        const TypePtr& et = ty->base;
+        int64_t len = ty->arrayLen;
+        if (et->isInteger() && et->size == 1 && tok_.is(TK::String)) {
+            std::string s = stringLiteral();
+            // C 允许恰好放下所有字符而没有 '\0' 的情况：char s[3] = "abc";
+            if (static_cast<int64_t>(s.size()) > len) error("字符串初始化值太长");
+            for (size_t i = 0; i < s.size(); ++i) initConst(et, InitDst{d.data, d.off + static_cast<int64_t>(i)}, s[i]);
+            return;
+        }
+        expect(TK::LBrace, "'{'");
+        int64_t i = 0;
+        while (!tok_.is(TK::RBrace)) {
+            if (i >= len) error("初始化值太多");
+            initializer(et, InitDst{d.data, d.off + i * et->size});
+            ++i;
+            if (!accept(TK::Comma)) break;
+        }
+        expect(TK::RBrace, "'}'");
+        return;
+    }
+    if (accept(TK::LBrace)) { // 标量也可以加花括号：int x = {1};
+        initializer(ty, d);
+        accept(TK::Comma);
+        expect(TK::RBrace, "'}'");
+        return;
+    }
+    if (!d.data) {
+        gen_.vpushLocal(ty, static_cast<int>(d.off));
+        assignExpr();
+        gen_.vstore();
+        gen_.vpop();
+        return;
+    }
+    bool savedFold = gen_.foldConstants;
+    gen_.foldConstants = true;
+    assignExpr();
+    gen_.genCast(ty);
+    gen_.foldConstants = savedFold;
+    SValue v = gen_.vtop();
+    if (v.kind != VKind::Const || v.lval) error("全局/静态变量的初始化值必须是常量表达式");
+    gen_.vpop();
+    if (v.sym >= 0) {
+        if (ty->size != 8) error("地址常量只能初始化指针或 long 类型的变量");
+        gen_.linker().addReloc(SecKind::Data, static_cast<size_t>(d.off), v.sym, RelType::Abs64, v.c);
+    } else {
+        initConst(ty, d, v.c);
+    }
+}
+
+// 为全局/静态变量分配 data 段存储并处理初始化值（'=' 已被吃掉时 hasInit 为真）
+void Parser::defineData(Symbol* s, bool hasInit) {
+    Linker& lk = gen_.linker();
+    if (hasInit && s->initialized) error("变量 '" + s->name + "' 重复初始化");
+    if (hasInit && s->type->isArray() && s->type->arrayLen < 0) s->type = arrayOf(s->type->base, static_cast<int>(countArrayInit(s->type)));
+    if (s->type->isArray() && s->type->arrayLen < 0) error("数组 '" + s->name + "' 的长度未知");
+    if (!s->defined) {
+        // 链接器符号是多个翻译单元共享的：已被别的翻译单元定义过就是重复定义
+        if (lk.symbol(s->linkSym).sec != SecKind::Undef) error("变量 '" + s->name + "' 重复定义");
+        size_t off = lk.data.allocate(static_cast<size_t>(s->type->size), static_cast<size_t>(s->type->align));
+        lk.defineSymbol(s->linkSym, SecKind::Data, off);
+        s->defined = true;
+    }
+    if (hasInit) {
+        s->initialized = true;
+        initializer(s->type, InitDst{true, static_cast<int64_t>(lk.symbol(s->linkSym).offset)});
+    }
+}
+
+// 文件作用域的变量声明。
+//   int x;          暂定定义（tentative definition）：分配并清零
+//   int x = 1;      定义并初始化（之前的暂定定义会被“补上”初始值）
+//   extern int x;   只是声明，存储由别处（可能是另一个翻译单元）定义
+//   static int x;   内部链接：其他翻译单元看不到
+void Parser::globalVariable(const Token& nameTok, TypePtr ty, Storage sc) {
+    if (ty->isVoid()) errorAt(nameTok.loc, "变量 '" + nameTok.text + "' 不能是 void 类型");
+    Symbol* s = syms_.lookupGlobal(nameTok.text);
+    if (s) {
+        if (s->kind != SymKind::Var) errorAt(nameTok.loc, "'" + nameTok.text + "' 重复声明为不同种类的符号");
+        if (!sameType(s->type, ty)) {
+            // 唯一允许的差别：数组长度从“未知”变为已知（extern int a[]; int a[3];）
+            bool completes = s->type->isArray() && ty->isArray() && sameType(s->type->base, ty->base) &&
+                             (s->type->arrayLen < 0 || ty->arrayLen < 0);
+            if (!completes) errorAt(nameTok.loc, "变量 '" + nameTok.text + "' 的声明与之前的声明冲突");
+            if (ty->arrayLen >= 0) s->type = ty;
+        }
+    } else {
+        Symbol ns;
+        ns.name = nameTok.text;
+        ns.kind = SymKind::Var;
+        ns.type = ty;
+        ns.loc = nameTok.loc;
+        ns.isGlobal = true;
+        Linker& lk = gen_.linker();
+        ns.linkSym = sc == Storage::Static ? lk.addLocalSymbol(nameTok.text) : lk.addSymbol(nameTok.text);
+        s = syms_.declare(ns);
+    }
+    bool hasInit = accept(TK::Assign);
+    if (sc == Storage::Extern && !hasInit) return;
+    defineData(s, hasInit);
+}
+
+// 翻译单元 = 一串外部声明（tcc 的 decl(VT_CONST)）：
+//   声明说明符 声明符 [, 声明符 ...] ;     —— 变量或函数原型
+//   声明说明符 声明符 { ... }              —— 函数定义
 void Parser::parseTranslationUnit() {
     while (!tok_.is(TK::Eof)) {
-        TypePtr base = declSpec();
-        Token nameTok;
-        while (accept(TK::Star)) base = pointerTo(base); // 返回指针的函数：int *f(...)
-        if (!tok_.is(TK::Ident)) error("此处需要函数名");
-        nameTok = tok_;
-        next();
-        expect(TK::LParen, "'('");
-        std::vector<std::string> names;
-        TypePtr ft = paramList(base, &names);
-        Symbol* fs = declareFunction(nameTok, ft);
-        if (accept(TK::Semi)) continue; // 只是函数原型（声明）
-        if (!tok_.is(TK::LBrace)) error("函数声明后需要 ';' 或函数体");
-        if (fs->defined) errorAt(nameTok.loc, "函数 '" + nameTok.text + "' 重复定义");
-        // 定义时以定义处的参数名为准（原型中的参数名可以不同或省略）
-        fs->type = ft;
-        funcDefinition(fs, names);
+        if (accept(TK::Semi)) continue;
+        Storage sc = Storage::None;
+        TypePtr base = declSpec(&sc);
+        if (accept(TK::Semi)) continue;
+        for (bool first = true;; first = false) {
+            TypePtr ty = base;
+            while (accept(TK::Star)) { // 返回指针的函数：int *f(...)，或指针变量
+                ty = pointerTo(ty);
+                skipQualifiers();
+            }
+            if (!tok_.is(TK::Ident)) error("此处需要标识符");
+            Token nameTok = tok_;
+            next();
+            if (accept(TK::LParen)) {
+                std::vector<std::string> names;
+                TypePtr ft = paramList(ty, &names);
+                Symbol* fs = declareFunction(nameTok, ft, sc == Storage::Static);
+                if (first && tok_.is(TK::LBrace)) {
+                    if (fs->defined) errorAt(nameTok.loc, "函数 '" + nameTok.text + "' 重复定义");
+                    // 定义时以定义处的参数名为准（原型中的参数名可以不同或省略）
+                    fs->type = ft;
+                    funcDefinition(fs, names);
+                    break;
+                }
+            } else {
+                globalVariable(nameTok, arraySuffix(ty), sc);
+            }
+            if (accept(TK::Comma)) continue;
+            expect(TK::Semi, "';'");
+            break;
+        }
     }
 }
 
@@ -213,7 +443,10 @@ TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* name
         }
         SourceLoc ploc = tok_.loc;
         TypePtr pt = declSpec();
-        while (accept(TK::Star)) pt = pointerTo(pt);
+        while (accept(TK::Star)) {
+            pt = pointerTo(pt);
+            skipQualifiers();
+        }
         std::string pname;
         if (tok_.is(TK::Ident)) {
             pname = tok_.text;
@@ -237,7 +470,7 @@ TypePtr Parser::paramList(const TypePtr& retType, std::vector<std::string>* name
 
 // 在全局作用域登记函数：第一次出现时同时在链接器中创建符号；
 // 再次出现（原型 + 定义）时检查前后类型一致。
-Symbol* Parser::declareFunction(const Token& nameTok, const TypePtr& ft) {
+Symbol* Parser::declareFunction(const Token& nameTok, const TypePtr& ft, bool isStatic) {
     Symbol* s = syms_.lookupGlobal(nameTok.text);
     if (s) {
         if (s->kind != SymKind::Func) errorAt(nameTok.loc, "'" + nameTok.text + "' 重复声明为不同种类的符号");
@@ -253,7 +486,7 @@ Symbol* Parser::declareFunction(const Token& nameTok, const TypePtr& ft) {
     ns.type = ft;
     ns.loc = nameTok.loc;
     ns.isGlobal = true;
-    ns.linkSym = gen_.linker().addSymbol(nameTok.text);
+    ns.linkSym = isStatic ? gen_.linker().addLocalSymbol(nameTok.text) : gen_.linker().addSymbol(nameTok.text);
     return syms_.declare(ns);
 }
 
@@ -751,6 +984,8 @@ void Parser::pushIdent(const Token& t) {
     if (!s) errorAt(t.loc, "未声明的标识符 '" + t.text + "'");
     if (s->kind == SymKind::Func) {
         gen_.vpushSym(s->type, s->linkSym);
+    } else if (s->isGlobal) {
+        gen_.vpushGlobal(s->type, s->linkSym); // 全局/静态变量：通过 RIP 相对寻址访问
     } else {
         gen_.vpushLocal(s->type, s->offset);
         // 数组变量的“值”是它的首地址，不是左值（不能 arr = ...）
@@ -778,6 +1013,16 @@ void Parser::primaryExpr() {
     } else if (tok_.is(TK::Ident)) {
         pushIdent(tok_);
         next();
+    } else if (tok_.is(TK::String)) {
+        // 字符串字面量：内容（含结尾 '\0'）放进 data 段，用一个局部符号指向它，
+        // 表达式的值就是这个 char 数组（使用时退化为 char*）。tcc 放在只读的 .rodata 段。
+        std::string s = stringLiteral();
+        Linker& lk = gen_.linker();
+        int sym = lk.addLocalSymbol(".L.str");
+        size_t off = lk.data.allocate(s.size() + 1, 1);
+        lk.data.writeBytes(off, s.data(), s.size());
+        lk.defineSymbol(sym, SecKind::Data, off);
+        gen_.vpushGlobal(arrayOf(tyChar(), static_cast<int>(s.size() + 1)), sym);
     } else if (accept(TK::LParen)) {
         expr();
         expect(TK::RParen, "')'");

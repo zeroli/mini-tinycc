@@ -19,6 +19,12 @@ int Linker::addSymbol(const std::string& name) {
     return idx;
 }
 
+int Linker::addLocalSymbol(const std::string& name) {
+    int idx = static_cast<int>(syms_.size());
+    syms_.push_back(LinkSymbol{name, SecKind::Undef, 0});
+    return idx;
+}
+
 int Linker::findSymbol(const std::string& name) const {
     auto it = index_.find(name);
     return it == index_.end() ? -1 : it->second;
@@ -43,13 +49,18 @@ void Linker::relocate() {
         if (syms_[r.sym].sec == SecKind::Undef) fatalError("未定义的符号 '" + syms_[r.sym].name + "'");
     }
 
-    ExecMemory mem(text.size());
+    // 内存布局：[ text | 填充到 16 字节 | data ]。两者在同一块内存中，
+    // 距离远小于 2GB，所以代码可以用 32 位 RIP 相对寻址访问全局变量。
+    dataBase_ = (text.size() + 15) & ~static_cast<size_t>(15);
+    ExecMemory mem(dataBase_ + data.size());
     std::memcpy(mem.ptr(), text.data(), text.size());
+    if (data.size()) std::memcpy(mem.ptr() + dataBase_, data.data(), data.size());
     uint8_t* base = mem.ptr();
     for (const Reloc& r : relocs_) {
-        uint8_t* p = base + r.offset;
-        uint64_t s = reinterpret_cast<uint64_t>(base + syms_[r.sym].offset);
-        uint64_t v = s + static_cast<uint64_t>(r.addend);
+        uint8_t* p = base + sectionBase(r.sec) + r.offset;
+        const LinkSymbol& s = syms_[r.sym];
+        uint64_t sa = reinterpret_cast<uint64_t>(base + sectionBase(s.sec) + s.offset);
+        uint64_t v = sa + static_cast<uint64_t>(r.addend);
         if (r.type == RelType::PC32) {
             int64_t rel = static_cast<int64_t>(v - reinterpret_cast<uint64_t>(p));
             if (rel < INT32_MIN || rel > INT32_MAX) fatalError("重定位超出 32 位范围：'" + syms_[r.sym].name + "'");
@@ -68,8 +79,8 @@ void* Linker::symbolAddress(const std::string& name) const {
     int idx = findSymbol(name);
     if (idx < 0 || !relocated_) return nullptr;
     const LinkSymbol& s = syms_[idx];
-    if (s.sec == SecKind::Text) return mem_.ptr() + s.offset;
-    return nullptr;
+    if (s.sec == SecKind::Undef) return nullptr;
+    return mem_.ptr() + sectionBase(s.sec) + s.offset;
 }
 
 } // namespace mtcc

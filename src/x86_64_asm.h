@@ -19,6 +19,9 @@ namespace mtcc {
 enum Reg : int {
     RAX = 0, RCX, RDX, RBX, RSP, RBP, RSI, RDI,
     R8, R9, R10, R11, R12, R13, R14, R15,
+    // 伪寄存器：作为内存操作数的“基址”时表示 RIP 相对寻址 [rip + disp32]。
+    // 访问全局变量时用它：disp32 由链接器通过 PC32 重定位填写（见 ripDispPos）。
+    RIP = 16,
 };
 
 const char* regName(int r);
@@ -58,6 +61,8 @@ public:
     explicit X86Asm(Section& text) : s_(text) {}
 
     size_t pos() const { return s_.size(); }
+    // 最近一条以 RIP 为基址的指令中 disp32 字段的位置
+    size_t ripDispPos() const { return ripDispPos_; }
     Section& section() { return s_; }
 
     // ---- 数据传送 ----
@@ -110,6 +115,7 @@ private:
     void emit32(uint32_t v) { s_.emit32(v); }
 
     Section& s_;
+    size_t ripDispPos_ = 0;
 };
 
 } // namespace mtcc
