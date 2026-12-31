@@ -159,7 +159,8 @@ Token Lexer::next() {
         return tok;
     }
     if (std::isdigit(static_cast<unsigned char>(c))) return lexNumber(std::move(tok));
-    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_') return lexIdent(std::move(tok));
+    if (std::isalpha(static_cast<unsigned char>(c)) || c == '_' || static_cast<unsigned char>(c) >= 0x80)
+        return lexIdent(std::move(tok));
     if (c == '\'') return lexChar(std::move(tok));
     if (c == '"') return lexString(std::move(tok));
     return lexPunct(std::move(tok));
@@ -217,7 +218,12 @@ Token Lexer::lexNumber(Token tok) {
 
 Token Lexer::lexIdent(Token tok) {
     size_t start = pos_;
-    while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_') advance();
+    // 与 GCC 10+ 一样，允许标识符中出现 UTF-8 字符（如中文变量名），
+    // 这样 #error 中文信息、被 #if 0 跳过的中文文本也能正常切分
+    auto identChar = [](char ch) {
+        return std::isalnum(static_cast<unsigned char>(ch)) || ch == '_' || static_cast<unsigned char>(ch) >= 0x80;
+    };
+    while (identChar(peek())) advance();
     tok.text = src_.substr(start, pos_ - start);
     auto& kw = keywordMap();
     auto it = kw.find(tok.text);

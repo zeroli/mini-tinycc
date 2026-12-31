@@ -8,9 +8,11 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "codegen.h"
 #include "linker.h"
+#include "preprocessor.h"
 #include "source.h"
 
 namespace mtcc {
@@ -23,6 +25,14 @@ public:
     void compileString(const std::string& code, const std::string& filename = "<string>");
     // 编译一个源文件
     void compileFile(const std::string& path);
+
+    // 预处理选项（对应 tcc 的 -I / -D / -U）
+    void addIncludePath(const std::string& dir) { includePaths_.push_back(dir); }
+    void define(const std::string& spec) { defines_.push_back(spec); } // "NAME"、"NAME=VALUE"
+    void undef(const std::string& name) { undefs_.push_back(name); }
+    // 只做预处理，返回结果文本（tcc -E）
+    std::string preprocessString(const std::string& code, const std::string& filename = "<string>");
+    std::string preprocessFile(const std::string& path);
 
     // 完成链接并把代码装入可执行内存（tcc_relocate）
     void relocate();
@@ -41,9 +51,13 @@ public:
 
 private:
     void compileSource(const std::shared_ptr<SourceFile>& file);
+    void setupPreprocessor(Preprocessor& pp) const;
 
     Linker linker_;
     CodeGen gen_;
+    std::vector<std::string> includePaths_;
+    std::vector<std::string> defines_;
+    std::vector<std::string> undefs_;
 };
 
 } // namespace mtcc

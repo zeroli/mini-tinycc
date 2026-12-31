@@ -23,6 +23,8 @@ add_library(minitcc_core STATIC ${CORE_SOURCES})
 target_include_directories(minitcc_core PUBLIC ${CMAKE_SOURCE_DIR}/src)
 # 类 Unix 系统上查找宿主符号需要 dlopen/dlsym（Windows 上为空）
 target_link_libraries(minitcc_core PUBLIC ${CMAKE_DL_LIBS})
+# 自带头文件的目录（stdio.h、string.h 等的精简版）
+target_compile_definitions(minitcc_core PRIVATE MINITCC_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include")
 
 # 命令行驱动程序（对应 tcc.c）
 add_executable(minitcc src/main.cpp)

@@ -6,6 +6,8 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
+#include <set>
 #include <string>
 
 #include "diag.h"
@@ -48,6 +50,9 @@ struct Token {
     SourceLoc loc;
     bool bol = false;          // 是否位于一行的开头（预处理指令需要）
     bool spaceBefore = false;  // 前面是否有空白（宏的 # 字符串化需要）
+    // 隐藏集（hide set）：产生这个 token 的宏展开链上的所有宏名。
+    // 处在某宏隐藏集里的 token 不会再被该宏展开 —— 这就是 #define X X+1 不会无限递归的原因。
+    std::shared_ptr<const std::set<std::string>> hideset;
 
     bool is(TK k) const { return kind == k; }
     // 关键字也算“类标识符”，预处理器做宏替换时需要按名字匹配
