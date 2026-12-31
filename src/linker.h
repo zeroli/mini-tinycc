@@ -61,6 +61,8 @@ public:
     void defineAbsolute(const std::string& name, const void* addr);
     // 加载动态库，未定义符号也会在其中查找（tcc_add_library）
     bool addLibrary(const std::string& name) { return host_.addLibrary(name); }
+    // 在宿主（已加载的 C 运行库等）中查找符号，找不到返回 nullptr
+    void* hostSymbol(const std::string& name) const { return host_.lookup(name); }
     const LinkSymbol& symbol(int idx) const { return syms_[idx]; }
 
     // 记录一条重定位（tcc 的 put_elf_reloc / greloca）

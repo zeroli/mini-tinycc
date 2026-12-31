@@ -73,7 +73,7 @@ mini-tinycc 是 TinyCC（下文简称 tcc）的“教学版复刻”。它实现
    `struct/union`、`typedef/enum`、全部整数运算符、`if/while/do/for/switch/break/continue`、
    函数与递归、全局变量与初始化器、字符串字面量、调用宿主 C 函数（含可变参数）、
    预处理器（`#include/#define/#if` 等）。
-   不支持：浮点数、按值传递/返回结构体、函数指针、位域、`goto` 等（文档中会说明原因）。
+   不支持：浮点数、按值传递/返回结构体、函数指针、位域等（文档中会说明原因）。
 
 ## 4. 步骤规划
 

@@ -26,7 +26,7 @@ target_link_libraries(minitcc_core PUBLIC ${CMAKE_DL_LIBS})
 # 自带头文件的目录（stdio.h、string.h 等的精简版）
 target_compile_definitions(minitcc_core PRIVATE MINITCC_INCLUDE_DIR="${CMAKE_SOURCE_DIR}/include")
 
-# 命令行驱动程序（对应 tcc.c）
+# 命令行驱动程序入口（对应 tcc.c；参数解析等逻辑在核心库的 driver.cpp 中）
 add_executable(minitcc src/main.cpp)
 target_link_libraries(minitcc PRIVATE minitcc_core)
 
@@ -35,6 +35,8 @@ file(GLOB TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/*.cpp)
 add_executable(unit_tests ${TEST_SOURCES})
 target_link_libraries(unit_tests PRIVATE minitcc_core)
 target_include_directories(unit_tests PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+# 测试需要找到 examples/ 目录
+target_compile_definitions(unit_tests PRIVATE MINITCC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 
 if(MINGW)
   # 静态链接运行库，避免运行时找不到 libstdc++ 等 DLL

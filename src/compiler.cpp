@@ -55,7 +55,13 @@ int Compiler::run(int argc, char** argv) {
     void* p = getSymbol("main");
     if (!p) fatalError("找不到 main 函数");
     using MainFn = int (*)(int, char**);
-    return reinterpret_cast<MainFn>(p)(argc, argv);
+    int ret = reinterpret_cast<MainFn>(p)(argc, argv);
+    // 被编译的程序用的是宿主 C 运行库（Windows 上是 msvcrt.dll）里的 printf，
+    // 它的缓冲区与本进程自己的 stdio 不是同一个。输出重定向到管道/文件时是全缓冲，
+    // 必须在 main 返回后主动 fflush(NULL)，否则输出可能丢失或与本进程输出乱序。
+    // （tcc -run 在 main 返回后会调用 exit()，效果相同。）
+    if (void* f = linker_.hostSymbol("fflush")) reinterpret_cast<int (*)(void*)>(f)(nullptr);
+    return ret;
 }
 
 } // namespace mtcc
