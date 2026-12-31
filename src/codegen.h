@@ -1,0 +1,133 @@
+// codegen.h —— 值栈（vstack）与代码生成器
+//
+// 这是 tcc 最精华的部分。tcc 没有 AST：语法分析器每识别出一个操作数，
+// 就把描述它的 SValue 压入值栈；每识别出一个运算符，就调用 gen_op()
+// 对栈顶的两个 SValue 生成代码，并把结果（又是一个 SValue）留在栈顶。
+//
+// SValue 描述“值在哪里”，而不是“值是多少”：
+//   Const  —— 编译期常量（或全局符号的地址）
+//   Local  —— 栈帧中 rbp+c 处的地址
+//   Reg    —— 在某个寄存器里
+//   LLocal —— 一个被溢出到栈上的“地址”（tcc 的 VT_LLOCAL）
+// 再加上 lval 标志：为 true 时，表示值是“位于上述地址处的内存”，即左值。
+//
+// 值只有在真正需要时才通过 gv() 装入寄存器（延迟加载），
+// 所以 `x + 1` 会被编译成 `mov eax,[rbp-4]; add rax,1`，而不是先把 1 装进寄存器。
+//
+// 与 tcc 一样，CodeGen 的成员函数分布在两个文件里：
+//   codegen.cpp    —— 平台无关部分（对应 tccgen.c 中的 vpush/gv/gen_op/gen_cast…）
+//   x86_64_gen.cpp —— x86-64 相关部分（对应 x86_64-gen.c 中的 load/store/gen_opi/gfunc_prolog…）
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "diag.h"
+#include "linker.h"
+#include "token.h"
+#include "types.h"
+#include "x86_64_asm.h"
+
+namespace mtcc {
+
+enum class VKind {
+    Const,  // c 是常量值
+    Local,  // 地址 rbp + c
+    Reg,    // 值在寄存器 reg 中；若 lval，则地址是 reg + c
+    LLocal, // 地址保存在栈槽 rbp + slot 中；值位于 该地址 + c（总是 lval）
+};
+
+struct SValue {
+    TypePtr type;
+    VKind kind = VKind::Const;
+    bool lval = false;
+    int reg = -1;
+    int64_t c = 0;
+    int slot = 0;
+};
+
+class CodeGen {
+public:
+    explicit CodeGen(Linker& linker);
+
+    // 开始编译新的翻译单元前清空状态（上一次编译可能因错误而中途退出）
+    void reset();
+
+    // 当前源码位置（由语法分析器维护），用于报错
+    SourceLoc loc;
+    // 是否做常量折叠。关闭后 1+2 也会生成真正的加法指令，便于测试代码生成。
+    bool foldConstants = true;
+
+    // ------------------------------------------------------------------
+    // 值栈操作（codegen.cpp）
+    // ------------------------------------------------------------------
+    void vpush(const SValue& v);
+    void vpushi(int64_t v, TypePtr type);        // 压入整数常量
+    void vpushLocal(TypePtr type, int offset);   // 压入局部变量（左值）
+    void vpop();
+    void vswap();
+    void vdup();
+    SValue& vtop() { return vstack_.back(); }
+    size_t vsize() const { return vstack_.size(); }
+    SValue& vat(size_t i) { return vstack_[i]; }
+
+    // 把栈顶装入一个“独占”的寄存器并返回寄存器号（tcc 的 gv）
+    int gv() { return gvAt(vstack_.size() - 1); }
+    int gvAt(size_t i);
+    // 把第 i 项强制装入指定寄存器 r
+    void loadInto(size_t i, int r);
+    // 溢出所有寄存器中的值（栈顶 n 项除外），用于函数调用前等场合（tcc 的 save_regs）
+    void saveRegs(size_t n);
+
+    // 对栈顶两项做二元运算，结果留在栈顶（tcc 的 gen_op）
+    void genOp(TK op);
+    // 把栈顶转换为类型 t（tcc 的 gen_cast）
+    void genCast(const TypePtr& t);
+    // 栈顶是一个常量吗（不含符号地址、非左值）
+    bool vtopIsConst() const;
+
+    // ------------------------------------------------------------------
+    // 函数与语句级代码生成（x86_64_gen.cpp）
+    // ------------------------------------------------------------------
+    // 函数序言：push rbp; mov rbp,rsp; sub rsp,N（N 稍后回填）
+    void genProlog();
+    // 函数尾声：回填所有 return 跳转、恢复栈帧并返回
+    void genEpilog();
+    // return 语句：把栈顶（已转换为返回类型）放入 rax 并跳到尾声
+    void genReturn();
+    bool inFunction() const { return inFunction_; }
+
+    // 在栈帧中分配 size 字节（按 align 对齐），返回相对 rbp 的偏移（负数）
+    int allocLocal(int size, int align);
+
+    X86Asm& as() { return asm_; }
+    Linker& linker() { return linker_; }
+
+private:
+    // ---- 寄存器分配 ----
+    int refCount(int r) const;   // 有多少个值栈项正在使用寄存器 r
+    int getReg();                // 取得一个空闲寄存器，必要时溢出
+    void saveReg(int r);         // 把寄存器 r 溢出到栈上
+
+    // ---- 后端（x86_64_gen.cpp）----
+    void load(int r, const SValue& v); // 把 v 的值装入寄存器 r（tcc 的 load）
+    void genOpInt(TK op);              // 整数二元运算（tcc 的 gen_opi）
+    void needCode();                   // 需要生成代码时调用：检查是否在函数内
+
+    void foldConst(TK op);
+
+    Linker& linker_;
+    X86Asm asm_;
+    std::vector<SValue> vstack_;
+
+    bool inFunction_ = false;
+    int loc_ = 0;                // 当前栈帧已分配到的最低偏移（tcc 的 loc）
+    size_t frameSizePos_ = 0;    // 序言中 sub rsp, imm32 的立即数位置
+    std::vector<size_t> retJumps_; // 所有 return 产生的 jmp（rel32 位置）
+};
+
+// 可分配的寄存器（全部是调用者保存的寄存器，Win64 与 System V 皆然）
+extern const int kRegPool[];
+extern const int kNumRegPool;
+
+} // namespace mtcc

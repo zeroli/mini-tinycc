@@ -260,6 +260,15 @@ void X86Asm::pop(int r) {
 
 void X86Asm::leave() { emit8(0xC9); }
 
+size_t X86Asm::subRsp32() {
+    emit8(0x48);
+    emit8(0x81);
+    modrmReg(ALU_SUB, RSP);
+    size_t p = pos();
+    emit32(0);
+    return p;
+}
+
 void X86Asm::patchRel32(size_t relPos, size_t target) {
     s_.write32(relPos, static_cast<uint32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(relPos + 4)));
 }

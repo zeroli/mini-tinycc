@@ -96,6 +96,8 @@ public:
     void push(int r);
     void pop(int r);
     void leave();
+    // sub rsp, imm32（固定 32 位立即数形式），返回立即数位置，用于函数结束后回填栈帧大小
+    size_t subRsp32();
 
     // 把位于 relPos 的 rel32 字段回填为跳到 target
     void patchRel32(size_t relPos, size_t target);
