@@ -208,6 +208,27 @@ std::vector<int> CodeGen::genProlog(int nparams) {
     return offs;
 }
 
+// switch 的分派代码：线性比较（tcc 会先排序，再生成二分查找；case 很多时更快）
+//   cmp rax, 值1 ; je case1
+//   cmp rax, 值2 ; je case2
+//   ...
+//   jmp <没有匹配>        ← 返回这个跳转链，由调用者回填到 default 或 switch 出口
+int CodeGen::genSwitch(const std::vector<CaseLabel>& cases) {
+    int r = gv();
+    for (const CaseLabel& c : cases) {
+        if (c.value >= INT32_MIN && c.value <= INT32_MAX) {
+            asm_.aluImm(ALU_CMP, r, static_cast<int32_t>(c.value));
+        } else {
+            int t = getReg();
+            asm_.movImm(t, c.value);
+            asm_.alu(ALU_CMP, r, t);
+        }
+        asm_.patchRel32(asm_.jcc32(CC_E), c.addr);
+    }
+    vpop();
+    return gjmp(0);
+}
+
 void CodeGen::genReturn(bool hasValue) {
     if (hasValue) {
         loadInto(vstack_.size() - 1, RAX);

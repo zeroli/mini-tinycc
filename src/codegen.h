@@ -127,6 +127,13 @@ public:
     int jmpAppend(int chain, int t);
     // 压入一个跳转链值（Jmp / JmpI）
     void vpushJmp(VKind kind, int chain);
+    // switch 分派：弹出栈顶（switch 的值），依次与每个 case 比较，相等则跳到对应地址。
+    // 返回“没有任何 case 匹配”时的跳转链。
+    struct CaseLabel {
+        int64_t value;
+        size_t addr;
+    };
+    int genSwitch(const std::vector<CaseLabel>& cases);
     // 当前代码位置（tcc 的 ind）
     size_t ind() const { return asm_.pos(); }
 

@@ -54,11 +54,21 @@ bool Parser::isTypeToken(const Token& t) const {
     case TK::KwVoid: case TK::KwChar: case TK::KwShort: case TK::KwInt:
     case TK::KwLong: case TK::KwSigned: case TK::KwUnsigned:
     case TK::KwStatic: case TK::KwExtern: case TK::KwConst: case TK::KwVolatile:
-    case TK::KwStruct: case TK::KwUnion:
+    case TK::KwStruct: case TK::KwUnion: case TK::KwEnum: case TK::KwTypedef:
         return true;
+    case TK::Ident:
+        // C 语法是“上下文相关”的：标识符是不是类型名，要查符号表才知道。
+        // 例如 T * x; 当 T 是 typedef 名时是声明，否则是乘法表达式。
+        return isTypedefName(t);
     default:
         return false;
     }
+}
+
+bool Parser::isTypedefName(const Token& t) const {
+    if (!t.is(TK::Ident)) return false;
+    Symbol* s = syms_.lookup(t.text);
+    return s && s->kind == SymKind::Typedef;
 }
 
 // 声明说明符（tcc 的 parse_btype）。C 允许关键字以任意顺序组合：
@@ -82,11 +92,22 @@ TypePtr Parser::declSpec(Storage* sc) {
             ++nStruct;
             structTy = structSpec();
         }
+        else if (tok_.is(TK::KwEnum)) {
+            ++nStruct;
+            structTy = enumSpec();
+        }
+        else if (nVoid + nChar + nShort + nInt + nLong + nSigned + nUnsigned + nStruct == 0 && isTypedefName(tok_)) {
+            // typedef 名只在还没有其他类型说明符时才当作类型：
+            // typedef int T; { long T; } 中的 T 是变量名
+            ++nStruct;
+            structTy = syms_.lookup(tok_.text)->type;
+            next();
+        }
         else if (accept(TK::KwConst) || accept(TK::KwVolatile)) continue;
-        else if (tok_.is(TK::KwStatic) || tok_.is(TK::KwExtern)) {
+        else if (tok_.is(TK::KwStatic) || tok_.is(TK::KwExtern) || tok_.is(TK::KwTypedef)) {
             if (!sc) error("此处不能使用存储类说明符");
             if (*sc != Storage::None) error("存储类说明符重复");
-            *sc = tok_.is(TK::KwStatic) ? Storage::Static : Storage::Extern;
+            *sc = tok_.is(TK::KwStatic) ? Storage::Static : tok_.is(TK::KwExtern) ? Storage::Extern : Storage::Typedef;
             next();
         } else break;
     }
@@ -188,6 +209,72 @@ TypePtr Parser::structSpec() {
     return t;
 }
 
+// enum 说明符（tcc 的 enum 分支，同样在 struct_decl 里）：
+//   enum Color { RED, GREEN = 5, BLUE }   定义：RED=0, GREEN=5, BLUE=6
+//   enum Color c;                         引用：必须已经定义过
+// 枚举类型的表示与 int 完全相同（4 字节有符号）；枚举常量是普通标识符名字空间里的
+// 编译期常量（SymKind::EnumConst），在表达式里直接变成立即数。
+TypePtr Parser::enumSpec() {
+    next(); // enum
+    std::string tag;
+    SourceLoc tagLoc = tok_.loc;
+    if (tok_.is(TK::Ident)) {
+        tag = tok_.text;
+        next();
+    }
+    if (!tok_.is(TK::LBrace)) {
+        if (tag.empty()) error("匿名 enum 必须带有枚举常量列表");
+        TypePtr t = syms_.lookupTag(tag);
+        if (!t) errorAt(tagLoc, "enum '" + tag + "' 未定义");
+        if (!t->isEnum) errorAt(tagLoc, "'" + tag + "' 被声明为不同种类的标签");
+        return t;
+    }
+    if (!tag.empty() && syms_.lookupTagCurrent(tag)) {
+        TypePtr old = syms_.lookupTagCurrent(tag);
+        if (!old->isEnum) errorAt(tagLoc, "'" + tag + "' 被声明为不同种类的标签");
+        errorAt(tagLoc, "enum '" + tag + "' 重复定义");
+    }
+    auto t = std::make_shared<Type>(*tyInt());
+    t->isEnum = true;
+    t->tag = tag;
+    if (!tag.empty()) syms_.declareTag(tag, t);
+    next(); // '{'
+    int64_t val = 0;
+    while (!tok_.is(TK::RBrace)) {
+        if (!tok_.is(TK::Ident)) error("此处需要枚举常量名");
+        Token nameTok = tok_;
+        next();
+        if (accept(TK::Assign)) val = constExpr();
+        if (val < INT32_MIN || val > INT32_MAX) errorAt(nameTok.loc, "枚举常量 '" + nameTok.text + "' 的值超出 int 范围");
+        Symbol s;
+        s.name = nameTok.text;
+        s.kind = SymKind::EnumConst;
+        s.type = tyInt();
+        s.loc = nameTok.loc;
+        s.value = val;
+        if (!syms_.declare(s)) errorAt(nameTok.loc, "'" + nameTok.text + "' 重复定义");
+        ++val; // 下一个枚举常量默认是前一个 + 1
+        if (!accept(TK::Comma)) break; // 允许最后一个逗号：enum { A, B, }
+    }
+    expect(TK::RBrace, "'}'");
+    return t;
+}
+
+// typedef 声明：typedef int T, *PT, A[3];
+// typedef 名和变量处在同一个名字空间，只是 kind 不同。同一作用域内用相同类型重复 typedef 是允许的（C11）。
+void Parser::declareTypedef(const Token& nameTok, const TypePtr& ty) {
+    if (Symbol* old = syms_.lookupCurrent(nameTok.text)) {
+        if (old->kind == SymKind::Typedef && sameType(old->type, ty)) return;
+        errorAt(nameTok.loc, "'" + nameTok.text + "' 重复定义");
+    }
+    Symbol s;
+    s.name = nameTok.text;
+    s.kind = SymKind::Typedef;
+    s.type = ty;
+    s.loc = nameTok.loc;
+    syms_.declare(s);
+}
+
 Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
     if (type->isVoid()) errorAt(loc, "变量 '" + name + "' 不能是 void 类型");
     if (type->isArray() && type->arrayLen < 0) errorAt(loc, "数组 '" + name + "' 的长度未知");
@@ -272,7 +359,10 @@ void Parser::localDeclaration() {
     for (;;) {
         Token nameTok;
         TypePtr ty = declarator(base, &nameTok);
-        if (sc != Storage::None) {
+        if (sc == Storage::Typedef) {
+            if (tok_.is(TK::Assign)) errorAt(nameTok.loc, "typedef '" + nameTok.text + "' 不能带初始化值");
+            declareTypedef(nameTok, ty);
+        } else if (sc != Storage::None) {
             // static 局部变量：生命周期是整个程序，只是名字的作用域在块内。
             // 链接器层面它就是一个局部（不导出）的全局变量。
             if (ty->isVoid()) errorAt(nameTok.loc, "变量 '" + nameTok.text + "' 不能是 void 类型");
@@ -518,6 +608,7 @@ void Parser::parseTranslationUnit() {
             Token nameTok = tok_;
             next();
             if (accept(TK::LParen)) {
+                if (sc == Storage::Typedef) errorAt(nameTok.loc, "暂不支持函数类型的 typedef");
                 std::vector<std::string> names;
                 TypePtr ft = paramList(ty, &names);
                 Symbol* fs = declareFunction(nameTok, ft, sc == Storage::Static);
@@ -528,6 +619,9 @@ void Parser::parseTranslationUnit() {
                     funcDefinition(fs, names);
                     break;
                 }
+            } else if (sc == Storage::Typedef) {
+                if (tok_.is(TK::Assign)) errorAt(nameTok.loc, "typedef '" + nameTok.text + "' 不能带初始化值");
+                declareTypedef(nameTok, arraySuffix(ty));
             } else {
                 globalVariable(nameTok, arraySuffix(ty), sc);
             }
@@ -622,8 +716,11 @@ void Parser::funcDefinition(Symbol* fs, const std::vector<std::string>& names) {
         p.offset = offs[i];
         if (!syms_.declare(p)) error("参数 '" + names[i] + "' 重复");
     }
+    labels_.clear();
     block();
     syms_.popScope();
+    for (const auto& kv : labels_)
+        if (!kv.second.defined) errorAt(kv.second.loc, "标签 '" + kv.first + "' 未定义");
     gen_.genEpilog();
 }
 
@@ -636,7 +733,7 @@ void Parser::block() {
     syms_.pushScope(); // 每个代码块是一个新的作用域
     while (!tok_.is(TK::RBrace)) {
         if (tok_.is(TK::Eof)) error("代码块没有结束，缺少 '}'");
-        if (isTypeName()) localDeclaration();
+        if (isTypeName() && !peek().is(TK::Colon)) localDeclaration(); // 'T:' 是标签而非声明
         else statement();
     }
     syms_.popScope();
@@ -654,6 +751,16 @@ void Parser::statement() {
         doStatement();
     } else if (accept(TK::KwFor)) {
         forStatement();
+    } else if (accept(TK::KwSwitch)) {
+        switchStatement();
+    } else if (accept(TK::KwCase)) {
+        caseLabel(false);
+    } else if (accept(TK::KwDefault)) {
+        caseLabel(true);
+    } else if (accept(TK::KwGoto)) {
+        gotoStatement();
+    } else if (tok_.is(TK::Ident) && peek().is(TK::Colon)) {
+        labelStatement();
     } else if (tok_.is(TK::KwBreak)) {
         if (!breakChain_) error("break 不在循环或 switch 中");
         next();
@@ -793,6 +900,99 @@ void Parser::forStatement() {
     gen_.gsym(a);
     gen_.gsymAddr(b, c);
     syms_.popScope();
+}
+
+// switch (e) S（tcc 的 block() 中 TOK_SWITCH 分支）。
+// 单遍编译器的难点：分派代码需要知道所有 case 的值和地址，而它们要等 S 解析完才知道。
+// 办法是先跳过 S，把分派代码放在 S 之后：
+//        <e>  存入临时槽 slot
+//        jmp DISPATCH
+//   S:   ...case 1: ...  case 2: ...  default: ...   （case 只记录“值 → 当前地址”）
+//        jmp 出口                                    （S 正常结束时不能掉进分派代码）
+//   DISPATCH:
+//        cmp [slot], 1 ; je case1 ...   jmp default 或 出口
+//   出口:                                             （break 也跳到这里）
+void Parser::switchStatement() {
+    expect(TK::LParen, "'('");
+    expr();
+    expect(TK::RParen, "')'");
+    if (!gen_.vtop().type->isInteger()) error("switch 的控制表达式必须是整数类型");
+    TypePtr t = integerPromote(gen_.vtop().type);
+    gen_.genCast(t);
+    int slot = gen_.allocLocal(8, 8);
+    gen_.vstoreSlot(slot);
+    int dispatch = gen_.gjmp(0);
+
+    SwitchCtx ctx;
+    ctx.type = t;
+    SwitchCtx* savedSwitch = switch_;
+    int* savedBreak = breakChain_;
+    int brk = 0;
+    switch_ = &ctx;
+    breakChain_ = &brk; // continue 不变：switch 里的 continue 属于外层循环
+    statement();
+    switch_ = savedSwitch;
+    breakChain_ = savedBreak;
+
+    brk = gen_.gjmp(brk);
+    gen_.gsym(dispatch);
+    gen_.vpushLocal(t, slot);
+    int noMatch = gen_.genSwitch(ctx.cases);
+    if (ctx.hasDefault) gen_.gsymAddr(noMatch, ctx.defaultAddr);
+    else gen_.gsym(noMatch);
+    gen_.gsym(brk);
+}
+
+// case 常量: / default:   —— 只是把“当前代码地址”登记到最内层 switch，然后继续解析后面的语句
+void Parser::caseLabel(bool isDefault) {
+    SourceLoc loc = tok_.loc;
+    if (!switch_) errorAt(loc, isDefault ? "default 不在 switch 中" : "case 不在 switch 中");
+    if (isDefault) {
+        if (switch_->hasDefault) errorAt(loc, "switch 中有多个 default");
+        switch_->hasDefault = true;
+        switch_->defaultAddr = gen_.ind();
+    } else {
+        int64_t v = constExpr();
+        // case 值要先转换成（提升后的）控制表达式类型再比较
+        if (switch_->type->size == 4) v = switch_->type->isUnsigned ? int64_t(uint32_t(v)) : int64_t(int32_t(v));
+        for (const CodeGen::CaseLabel& c : switch_->cases)
+            if (c.value == v) errorAt(loc, "case 值 " + std::to_string(v) + " 重复");
+        switch_->cases.push_back(CodeGen::CaseLabel{v, gen_.ind()});
+    }
+    expect(TK::Colon, "':'");
+    statement();
+}
+
+// goto L;   标签的作用域是整个函数，所以可以向前跳（L 尚未出现）也可以向后跳。
+// 向前跳时和 break 一样，把跳转挂到该标签的链表上，等标签出现时回填。
+void Parser::gotoStatement() {
+    if (!tok_.is(TK::Ident)) error("goto 后面需要标签名");
+    auto it = labels_.find(tok_.text);
+    if (it == labels_.end()) {
+        LabelInfo li;
+        li.loc = tok_.loc;
+        it = labels_.emplace(tok_.text, li).first;
+    }
+    LabelInfo& L = it->second;
+    if (L.defined) gen_.gjmpAddr(L.addr);
+    else L.chain = gen_.gjmp(L.chain);
+    next();
+    expect(TK::Semi, "';'");
+}
+
+// 标签:  语句
+void Parser::labelStatement() {
+    Token nameTok = tok_;
+    next(); // 标识符
+    next(); // ':'
+    LabelInfo& L = labels_[nameTok.text];
+    if (L.defined) errorAt(nameTok.loc, "标签 '" + nameTok.text + "' 重复定义");
+    L.defined = true;
+    L.loc = nameTok.loc;
+    L.addr = gen_.ind();
+    gen_.gsym(L.chain); // 回填之前所有向前的 goto
+    L.chain = 0;
+    statement();
 }
 
 // ---------------------------------------------------------------------------
@@ -1114,7 +1314,10 @@ void Parser::callExpr() {
 void Parser::pushIdent(const Token& t) {
     Symbol* s = syms_.lookup(t.text);
     if (!s) errorAt(t.loc, "未声明的标识符 '" + t.text + "'");
-    if (s->kind == SymKind::Func) {
+    if (s->kind == SymKind::Typedef) errorAt(t.loc, "'" + t.text + "' 是类型名，不能用在表达式中");
+    if (s->kind == SymKind::EnumConst) {
+        gen_.vpushi(s->value, tyInt()); // 枚举常量就是一个 int 立即数
+    } else if (s->kind == SymKind::Func) {
         gen_.vpushSym(s->type, s->linkSym);
     } else if (s->isGlobal) {
         gen_.vpushGlobal(s->type, s->linkSym); // 全局/静态变量：通过 RIP 相对寻址访问

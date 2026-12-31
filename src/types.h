@@ -43,7 +43,8 @@ struct Type {
 
     std::vector<Member> members; // Struct/Union: 成员
     bool complete = true;        // Struct/Union: 是否已定义成员（前向声明时为 false）
-    std::string tag;             // Struct/Union: 标签名
+    std::string tag;             // Struct/Union/enum: 标签名
+    bool isEnum = false;         // 枚举类型：表示上与 int 完全相同，只是名字不同
 
     bool isInteger() const {
         return kind == TypeKind::Char || kind == TypeKind::Short || kind == TypeKind::Int ||

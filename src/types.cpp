@@ -130,7 +130,7 @@ std::string typeToString(const TypePtr& t) {
     case TypeKind::Void: return "void";
     case TypeKind::Char: return u + "char";
     case TypeKind::Short: return u + "short";
-    case TypeKind::Int: return u + "int";
+    case TypeKind::Int: return t->isEnum ? "enum " + (t->tag.empty() ? std::string("<匿名>") : t->tag) : u + "int";
     case TypeKind::Long: return u + "long";
     case TypeKind::Ptr: return typeToString(t->base) + " *";
     case TypeKind::Array:

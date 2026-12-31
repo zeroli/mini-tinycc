@@ -10,6 +10,7 @@
 #pragma once
 
 #include <string>
+#include <unordered_map>
 
 #include "codegen.h"
 #include "lexer.h"
@@ -35,7 +36,7 @@ private:
 
     // ---- 声明 ----
     // 存储类说明符
-    enum class Storage { None, Static, Extern };
+    enum class Storage { None, Static, Extern, Typedef };
     // 初始化的目标：data 段中的偏移（全局/静态变量），或相对 rbp 的偏移（局部变量）
     struct InitDst {
         bool data;
@@ -45,6 +46,9 @@ private:
     bool isTypeToken(const Token& t) const;
     TypePtr declSpec(Storage* sc = nullptr);
     TypePtr structSpec();
+    TypePtr enumSpec();
+    bool isTypedefName(const Token& t) const;
+    void declareTypedef(const Token& nameTok, const TypePtr& ty);
     void skipQualifiers();
     TypePtr declarator(TypePtr base, Token* nameTok);
     TypePtr arraySuffix(TypePtr base);
@@ -70,6 +74,10 @@ private:
     void whileStatement();
     void doStatement();
     void forStatement();
+    void switchStatement();
+    void caseLabel(bool isDefault);
+    void gotoStatement();
+    void labelStatement();
     // 在新的 break/continue 链表上下文中分析循环体
     void loopBody(int* breakChain, int* continueChain);
 
@@ -99,6 +107,24 @@ private:
     // 当前最内层循环的 break / continue 跳转链（tcc 中作为 block() 的参数 bsym/csym 传递）
     int* breakChain_ = nullptr;
     int* continueChain_ = nullptr;
+
+    // 当前最内层的 switch（case/default 把自己登记到这里）
+    struct SwitchCtx {
+        TypePtr type;                          // 控制表达式（提升后）的类型
+        std::vector<CodeGen::CaseLabel> cases;
+        bool hasDefault = false;
+        size_t defaultAddr = 0;
+    };
+    SwitchCtx* switch_ = nullptr;
+
+    // 当前函数中的标签（goto 的目标）。标签的作用域是整个函数。
+    struct LabelInfo {
+        bool defined = false;
+        size_t addr = 0; // 已定义：标签的地址
+        int chain = 0;   // 未定义：所有向前跳到它的 goto 组成的跳转链
+        SourceLoc loc;   // 第一次出现的位置（报“未定义的标签”用）
+    };
+    std::unordered_map<std::string, LabelInfo> labels_;
 };
 
 } // namespace mtcc

@@ -92,7 +92,7 @@ mini-tinycc 是 TinyCC（下文简称 tcc）的“教学版复刻”。它实现
 | step10 | 更多整数类型与类型转换 |
 | step11 | 全局变量、字符串字面量、初始化器 |
 | step12 | 结构体与联合体 |
-| step13 | `typedef`、`enum` 与 `switch` |
+| step13 | `typedef`、`enum`、`switch` 与 `goto` |
 | step14 | 调用宿主函数：符号解析与 PLT |
 | step15 | 预处理器 |
 | step16 | 命令行驱动与示例程序 |
