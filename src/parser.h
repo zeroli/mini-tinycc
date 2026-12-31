@@ -32,8 +32,11 @@ private:
     [[noreturn]] void error(const std::string& msg);
 
     // ---- 声明 ----
+    bool isTypeName() const;
     TypePtr declSpec();
     void funcDefinition(const TypePtr& retType, const std::string& name);
+    void localDeclaration();
+    Symbol* declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc);
 
     // ---- 语句 ----
     void block();
@@ -44,9 +47,12 @@ private:
     void assignExpr();        // 赋值
     void binaryExpr(int minPrec);
     void unaryExpr();
+    void postfixExpr();
     void primaryExpr();
 
     void pushNumber(const Token& t);
+    void pushIdent(const Token& t);
+    void incDec(bool prefix, TK op);
 
     TokenSource& src_;
     Token tok_;

@@ -31,9 +31,43 @@ void Parser::error(const std::string& msg) { errorAt(tok_.loc, msg); }
 // 声明
 // ---------------------------------------------------------------------------
 
+bool Parser::isTypeName() const { return tok_.is(TK::KwInt); }
+
 TypePtr Parser::declSpec() {
     if (accept(TK::KwInt)) return tyInt();
     error("此处需要类型名");
+}
+
+Symbol* Parser::declareLocal(const std::string& name, const TypePtr& type, const SourceLoc& loc) {
+    Symbol s;
+    s.name = name;
+    s.kind = SymKind::Var;
+    s.type = type;
+    s.loc = loc;
+    s.offset = gen_.allocLocal(type->size, type->align);
+    Symbol* p = syms_.declare(s);
+    if (!p) errorAt(loc, "变量 '" + name + "' 重复定义");
+    return p;
+}
+
+// 局部变量声明：int a, b = 1, c;
+void Parser::localDeclaration() {
+    TypePtr base = declSpec();
+    for (;;) {
+        if (!tok_.is(TK::Ident)) error("此处需要变量名");
+        Token nameTok = tok_;
+        next();
+        Symbol* sym = declareLocal(nameTok.text, base, nameTok.loc);
+        if (accept(TK::Assign)) {
+            // 初始化就是一次普通的赋值：压入变量，计算右值，vstore
+            gen_.vpushLocal(sym->type, sym->offset);
+            assignExpr();
+            gen_.vstore();
+            gen_.vpop();
+        }
+        if (!accept(TK::Comma)) break;
+    }
+    expect(TK::Semi, "';'");
 }
 
 void Parser::parseTranslationUnit() {
@@ -66,10 +100,13 @@ void Parser::funcDefinition(const TypePtr& retType, const std::string& name) {
 
 void Parser::block() {
     expect(TK::LBrace, "'{'");
+    syms_.pushScope(); // 每个代码块是一个新的作用域
     while (!tok_.is(TK::RBrace)) {
         if (tok_.is(TK::Eof)) error("代码块没有结束，缺少 '}'");
-        statement();
+        if (isTypeName()) localDeclaration();
+        else statement();
     }
+    syms_.popScope();
     next();
 }
 
@@ -102,7 +139,41 @@ void Parser::expr() {
     }
 }
 
-void Parser::assignExpr() { binaryExpr(1); }
+static bool isAssignOp(TK k, TK* binop) {
+    switch (k) {
+    case TK::AddAssign: *binop = TK::Plus; return true;
+    case TK::SubAssign: *binop = TK::Minus; return true;
+    case TK::MulAssign: *binop = TK::Star; return true;
+    case TK::DivAssign: *binop = TK::Slash; return true;
+    case TK::ModAssign: *binop = TK::Percent; return true;
+    case TK::ShlAssign: *binop = TK::Shl; return true;
+    case TK::ShrAssign: *binop = TK::Shr; return true;
+    case TK::AndAssign: *binop = TK::Amp; return true;
+    case TK::OrAssign: *binop = TK::Or; return true;
+    case TK::XorAssign: *binop = TK::Xor; return true;
+    default: return false;
+    }
+}
+
+// 赋值是右结合的：a = b = c 等价于 a = (b = c)
+void Parser::assignExpr() {
+    binaryExpr(1);
+    TK binop;
+    if (tok_.is(TK::Assign)) {
+        if (!gen_.vtop().lval) error("赋值号左边不是左值");
+        next();
+        assignExpr();
+        gen_.vstore();
+    } else if (isAssignOp(tok_.kind, &binop)) {
+        // a += b 编译为：复制左值 a，计算 a + b，再存回 a（tcc 中也是 vdup + gen_op + vstore）
+        if (!gen_.vtop().lval) error("复合赋值号左边不是左值");
+        next();
+        gen_.vdup();
+        assignExpr();
+        gen_.genOp(binop);
+        gen_.vstore();
+    }
+}
 
 // 二元运算符的优先级（数字越大越优先）
 static int binaryPrec(TK k) {
@@ -149,9 +220,55 @@ void Parser::unaryExpr() {
         unaryExpr(); // !x 实现为 x == 0
         gen_.vpushi(0, tyInt());
         gen_.genOp(TK::Eq);
+    } else if (tok_.is(TK::Inc) || tok_.is(TK::Dec)) {
+        TK op = tok_.kind == TK::Inc ? TK::Plus : TK::Minus;
+        next();
+        unaryExpr();
+        incDec(true, op);
     } else {
-        primaryExpr();
+        postfixExpr();
     }
+}
+
+// ++x / --x / x++ / x--
+void Parser::incDec(bool prefix, TK op) {
+    if (!gen_.vtop().lval) error("++/-- 的操作数必须是左值");
+    if (prefix) {
+        // ++x 就是 x += 1：结果是新值
+        gen_.vdup();
+        gen_.vpushi(1, tyInt());
+        gen_.genOp(op);
+        gen_.vstore();
+    } else {
+        // x++：先把旧值取到寄存器里，再计算并存回新值，最后丢弃新值只保留旧值
+        gen_.vdup();         // [x, x]
+        gen_.gv();           // [x, 旧值]
+        gen_.vswap();        // [旧值, x]
+        gen_.vdup();         // [旧值, x, x]
+        gen_.vpushi(1, tyInt());
+        gen_.genOp(op);      // [旧值, x, 新值]
+        gen_.vstore();       // [旧值, 新值]
+        gen_.vpop();         // [旧值]
+    }
+}
+
+void Parser::postfixExpr() {
+    primaryExpr();
+    for (;;) {
+        if (tok_.is(TK::Inc) || tok_.is(TK::Dec)) {
+            TK op = tok_.kind == TK::Inc ? TK::Plus : TK::Minus;
+            next();
+            incDec(false, op);
+        } else {
+            break;
+        }
+    }
+}
+
+void Parser::pushIdent(const Token& t) {
+    Symbol* s = syms_.lookup(t.text);
+    if (!s) errorAt(t.loc, "未声明的标识符 '" + t.text + "'");
+    gen_.vpushLocal(s->type, s->offset);
 }
 
 // 整数常量的类型：能放进 int 就是 int，否则依次尝试 unsigned int、long、unsigned long
@@ -170,6 +287,9 @@ void Parser::pushNumber(const Token& t) {
 void Parser::primaryExpr() {
     if (tok_.is(TK::Number)) {
         pushNumber(tok_);
+        next();
+    } else if (tok_.is(TK::Ident)) {
+        pushIdent(tok_);
         next();
     } else if (accept(TK::LParen)) {
         expr();

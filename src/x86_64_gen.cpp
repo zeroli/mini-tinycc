@@ -35,6 +35,23 @@ void CodeGen::load(int r, const SValue& v) {
     }
 }
 
+// 把寄存器 r 的值存入左值 v（tcc 的 store）
+void CodeGen::store(int r, const SValue& v) {
+    int size = v.type->size;
+    switch (v.kind) {
+    case VKind::Local: asm_.store(r, RBP, static_cast<int32_t>(v.c), size); break;
+    case VKind::Reg: asm_.store(r, v.reg, static_cast<int32_t>(v.c), size); break;
+    case VKind::LLocal: {
+        int32_t slot = v.slot, disp = static_cast<int32_t>(v.c);
+        int ra = getReg(); // 地址被溢出过：先取回地址
+        asm_.load(ra, RBP, slot, 8, true);
+        asm_.store(r, ra, disp, size);
+        break;
+    }
+    case VKind::Const: errorAt(loc, "内部错误：不能存入常量");
+    }
+}
+
 static int condCode(TK op, bool uns) {
     switch (op) {
     case TK::Eq: return CC_E;

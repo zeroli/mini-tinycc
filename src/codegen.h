@@ -81,6 +81,8 @@ public:
 
     // 对栈顶两项做二元运算，结果留在栈顶（tcc 的 gen_op）
     void genOp(TK op);
+    // 赋值：把栈顶的值存入次栈顶的左值，弹出左值，结果（赋值表达式的值）留在栈顶（tcc 的 vstore）
+    void vstore();
     // 把栈顶转换为类型 t（tcc 的 gen_cast）
     void genCast(const TypePtr& t);
     // 栈顶是一个常量吗（不含符号地址、非左值）
@@ -111,6 +113,7 @@ private:
 
     // ---- 后端（x86_64_gen.cpp）----
     void load(int r, const SValue& v); // 把 v 的值装入寄存器 r（tcc 的 load）
+    void store(int r, const SValue& v); // 把寄存器 r 存入左值 v（tcc 的 store）
     void genOpInt(TK op);              // 整数二元运算（tcc 的 gen_opi）
     void needCode();                   // 需要生成代码时调用：检查是否在函数内
 
