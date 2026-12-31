@@ -35,6 +35,9 @@ enum class VKind {
     Local,  // 地址 rbp + c
     Reg,    // 值在寄存器 reg 中；若 lval，则地址是 reg + c
     LLocal, // 地址保存在栈槽 rbp + slot 中；值位于 该地址 + c（总是 lval）
+    Cmp,    // 值在 CPU 标志位中：条件码 c 成立为 1，否则为 0（tcc 的 VT_CMP）
+    Jmp,    // 跳转链 c 中的跳转若发生则值为 1，顺序执行下来则为 0（tcc 的 VT_JMP）
+    JmpI,   // 与 Jmp 相反：跳转发生为 0，顺序执行为 1（tcc 的 VT_JMPI）
 };
 
 struct SValue {
@@ -85,8 +88,32 @@ public:
     void vstore();
     // 把栈顶转换为类型 t（tcc 的 gen_cast）
     void genCast(const TypePtr& t);
+    // 逻辑非 !x：对比较结果只需翻转条件码，不生成任何指令
+    void genLogicalNot();
     // 栈顶是一个常量吗（不含符号地址、非左值）
     bool vtopIsConst() const;
+    // 弹出栈顶，按 8 字节存入栈槽 slot（条件表达式 ?: 用）
+    void vstoreSlot(int slot);
+
+    // ------------------------------------------------------------------
+    // 条件与跳转（跳转链表，见 docs/step07）
+    // ------------------------------------------------------------------
+    // 弹出栈顶并生成条件跳转：jumpIfFalse 为真时“值为假则跳转”，否则“值为真则跳转”。
+    // 新的跳转被挂到链表 chain 上，返回新的链表头（tcc 的 gvtst）
+    int genTest(bool jumpIfFalse, int chain);
+    // 生成一个无条件跳转并挂到链表上（tcc 的 gjmp）
+    int gjmp(int chain);
+    // 生成跳到已知地址 addr 的跳转（向后跳转，tcc 的 gjmp_addr）
+    void gjmpAddr(size_t addr);
+    // 把链表中所有跳转的目标回填为当前位置 / 指定地址（tcc 的 gsym / gsym_addr）
+    void gsym(int chain) { gsymAddr(chain, asm_.pos()); }
+    void gsymAddr(int chain, size_t addr);
+    // 把链表 t 接到链表 chain 的末尾
+    int jmpAppend(int chain, int t);
+    // 压入一个跳转链值（Jmp / JmpI）
+    void vpushJmp(VKind kind, int chain);
+    // 当前代码位置（tcc 的 ind）
+    size_t ind() const { return asm_.pos(); }
 
     // ------------------------------------------------------------------
     // 函数与语句级代码生成（x86_64_gen.cpp）
@@ -118,6 +145,11 @@ private:
     void needCode();                   // 需要生成代码时调用：检查是否在函数内
 
     void foldConst(TK op);
+    int gjcc(int cc, int chain);
+    bool isFlagLike(size_t i) const {
+        VKind k = vstack_[i].kind;
+        return k == VKind::Cmp || k == VKind::Jmp || k == VKind::JmpI;
+    }
 
     Linker& linker_;
     X86Asm asm_;
@@ -126,7 +158,7 @@ private:
     bool inFunction_ = false;
     int loc_ = 0;                // 当前栈帧已分配到的最低偏移（tcc 的 loc）
     size_t frameSizePos_ = 0;    // 序言中 sub rsp, imm32 的立即数位置
-    std::vector<size_t> retJumps_; // 所有 return 产生的 jmp（rel32 位置）
+    int retChain_ = 0;           // 所有 return 产生的 jmp 组成的跳转链（tcc 的 rsym）
 };
 
 // 可分配的寄存器（全部是调用者保存的寄存器，Win64 与 System V 皆然）

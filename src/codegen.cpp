@@ -18,7 +18,12 @@ void CodeGen::reset() {
 // 值栈基本操作
 // ---------------------------------------------------------------------------
 
-void CodeGen::vpush(const SValue& v) { vstack_.push_back(v); }
+// 标志位不能“跨指令”保存：压入新值之前，必须先把栈顶的比较结果/跳转链物化到寄存器中，
+// 否则后续生成的指令会破坏标志位（tcc 的 vsetc 中有同样的检查）。
+void CodeGen::vpush(const SValue& v) {
+    if (!vstack_.empty() && isFlagLike(vstack_.size() - 1)) gv();
+    vstack_.push_back(v);
+}
 
 void CodeGen::vpushi(int64_t v, TypePtr type) {
     SValue sv;
@@ -37,9 +42,18 @@ void CodeGen::vpushLocal(TypePtr type, int offset) {
     vpush(sv);
 }
 
-void CodeGen::vpop() { vstack_.pop_back(); }
+// 丢弃一个跳转链值时，链上的跳转仍然存在于代码中，必须把它们回填到当前位置
+// （否则 rel32 里存的是链表指针，会跳到错误的地方）。tcc 的 vpop 也这样做。
+void CodeGen::vpop() {
+    SValue& v = vtop();
+    if (v.kind == VKind::Jmp || v.kind == VKind::JmpI) gsym(static_cast<int>(v.c));
+    vstack_.pop_back();
+}
 
-void CodeGen::vswap() { std::swap(vstack_[vstack_.size() - 1], vstack_[vstack_.size() - 2]); }
+void CodeGen::vswap() {
+    if (isFlagLike(vstack_.size() - 1)) gv();
+    std::swap(vstack_[vstack_.size() - 1], vstack_[vstack_.size() - 2]);
+}
 
 // 复制栈顶。注意：复制后两个值栈项可能共享同一个寄存器，
 // 所以 gv() 必须保证返回的寄存器是“独占”的（见 gvAt）。
@@ -101,6 +115,7 @@ void CodeGen::saveReg(int r) {
 
 void CodeGen::saveRegs(size_t n) {
     for (size_t i = 0; i + n < vstack_.size(); ++i) {
+        if (isFlagLike(i)) gvAt(i);
         if (vstack_[i].kind == VKind::Reg) saveReg(vstack_[i].reg);
     }
 }
@@ -140,6 +155,124 @@ int CodeGen::allocLocal(int size, int align) {
     if (align < 1) align = 1;
     loc_ = -alignTo(-loc_ + size, align);
     return loc_;
+}
+
+void CodeGen::vstoreSlot(int slot) {
+    int r = gv();
+    asm_.store(r, RBP, slot, 8);
+    vpop();
+}
+
+// ---------------------------------------------------------------------------
+// 跳转链表
+//
+// 向前跳转的目标在生成跳转时还不知道。tcc 的做法非常巧妙：把尚未回填的跳转
+// 串成一个链表，“next 指针”就存放在跳转指令自己的 rel32 字段里，0 表示链表结束。
+// 目标确定后，gsym() 沿着链表把每个 rel32 改写为真正的相对位移。
+// ---------------------------------------------------------------------------
+
+int CodeGen::gjmp(int chain) {
+    needCode();
+    size_t p = asm_.jmp32();
+    linker_.text.write32(p, static_cast<uint32_t>(chain));
+    return static_cast<int>(p);
+}
+
+int CodeGen::gjcc(int cc, int chain) {
+    needCode();
+    size_t p = asm_.jcc32(cc);
+    linker_.text.write32(p, static_cast<uint32_t>(chain));
+    return static_cast<int>(p);
+}
+
+void CodeGen::gjmpAddr(size_t addr) {
+    needCode();
+    size_t p = asm_.jmp32();
+    asm_.patchRel32(p, addr);
+}
+
+void CodeGen::gsymAddr(int chain, size_t addr) {
+    while (chain) {
+        int next = static_cast<int>(linker_.text.read32(static_cast<size_t>(chain)));
+        asm_.patchRel32(static_cast<size_t>(chain), addr);
+        chain = next;
+    }
+}
+
+int CodeGen::jmpAppend(int chain, int t) {
+    if (!chain) return t;
+    int p = chain;
+    for (;;) {
+        int next = static_cast<int>(linker_.text.read32(static_cast<size_t>(p)));
+        if (!next) break;
+        p = next;
+    }
+    linker_.text.write32(static_cast<size_t>(p), static_cast<uint32_t>(t));
+    return chain;
+}
+
+void CodeGen::vpushJmp(VKind kind, int chain) {
+    SValue sv;
+    sv.type = tyInt();
+    if (!chain) {
+        // 链表为空：根本没有跳转，值是确定的
+        sv.kind = VKind::Const;
+        sv.c = kind == VKind::JmpI ? 1 : 0;
+    } else {
+        sv.kind = kind;
+        sv.c = chain;
+    }
+    vpush(sv);
+}
+
+int CodeGen::genTest(bool jumpIfFalse, int chain) {
+    SValue& v = vtop();
+    if (v.kind == VKind::Cmp) {
+        int cc = static_cast<int>(v.c);
+        if (jumpIfFalse) cc ^= 1; // 条件取反：只需翻转条件码最低位
+        vstack_.pop_back();
+        return gjcc(cc, chain);
+    }
+    if (v.kind == VKind::Jmp || v.kind == VKind::JmpI) {
+        bool jumpsMeanTrue = v.kind == VKind::Jmp;
+        int t = static_cast<int>(v.c);
+        vstack_.pop_back();
+        if (jumpsMeanTrue != jumpIfFalse) {
+            // 已有的跳转恰好就是我们想要的方向：直接把两个链表连起来
+            return jmpAppend(chain, t);
+        }
+        // 方向相反：顺序执行的情况才需要跳转，而已有跳转的目标就是这里
+        int nt = gjmp(chain);
+        gsym(t);
+        return nt;
+    }
+    if (v.kind == VKind::Const && !v.lval) {
+        bool truth = v.c != 0;
+        vstack_.pop_back();
+        if (truth != jumpIfFalse) return gjmp(chain); // 条件恒成立：无条件跳转
+        return chain;                                 // 条件恒不成立：什么也不生成
+    }
+    if (!v.type->isScalar() && !v.type->isArray()) errorAt(loc, "条件表达式需要标量类型");
+    int r = gv();
+    asm_.test(r, r);
+    SValue& nv = vtop();
+    nv.kind = VKind::Cmp;
+    nv.c = CC_NE;
+    return genTest(jumpIfFalse, chain);
+}
+
+void CodeGen::genLogicalNot() {
+    SValue& v = vtop();
+    if (v.kind == VKind::Cmp) {
+        v.c ^= 1;
+    } else if (v.kind == VKind::Jmp) {
+        v.kind = VKind::JmpI;
+    } else if (v.kind == VKind::JmpI) {
+        v.kind = VKind::Jmp;
+    } else {
+        vpushi(0, tyInt());
+        genOp(TK::Eq);
+    }
 }
 
 // ---------------------------------------------------------------------------

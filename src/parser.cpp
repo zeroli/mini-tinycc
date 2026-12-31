@@ -113,6 +113,24 @@ void Parser::block() {
 void Parser::statement() {
     if (tok_.is(TK::LBrace)) {
         block();
+    } else if (accept(TK::KwIf)) {
+        ifStatement();
+    } else if (accept(TK::KwWhile)) {
+        whileStatement();
+    } else if (accept(TK::KwDo)) {
+        doStatement();
+    } else if (accept(TK::KwFor)) {
+        forStatement();
+    } else if (tok_.is(TK::KwBreak)) {
+        if (!breakChain_) error("break 不在循环或 switch 中");
+        next();
+        *breakChain_ = gen_.gjmp(*breakChain_);
+        expect(TK::Semi, "';'");
+    } else if (tok_.is(TK::KwContinue)) {
+        if (!continueChain_) error("continue 不在循环中");
+        next();
+        *continueChain_ = gen_.gjmp(*continueChain_);
+        expect(TK::Semi, "';'");
     } else if (accept(TK::KwReturn)) {
         expr();
         gen_.genCast(curRetType_);
@@ -125,6 +143,117 @@ void Parser::statement() {
         gen_.vpop(); // 表达式语句的值被丢弃
         expect(TK::Semi, "';'");
     }
+}
+
+// if (c) A else B:
+//       <c>  jcc(假) → L1        (genTest 返回的链表 t)
+//       <A>  jmp → L2            (链表 u)
+//   L1: <B>
+//   L2:
+void Parser::ifStatement() {
+    expect(TK::LParen, "'('");
+    expr();
+    expect(TK::RParen, "')'");
+    int t = gen_.genTest(true, 0);
+    statement();
+    if (accept(TK::KwElse)) {
+        int u = gen_.gjmp(0);
+        gen_.gsym(t);
+        statement();
+        gen_.gsym(u);
+    } else {
+        gen_.gsym(t);
+    }
+}
+
+void Parser::loopBody(int* breakChain, int* continueChain) {
+    int* savedB = breakChain_;
+    int* savedC = continueChain_;
+    breakChain_ = breakChain;
+    continueChain_ = continueChain;
+    statement();
+    breakChain_ = savedB;
+    continueChain_ = savedC;
+}
+
+// while (c) S:
+//   D:  <c>  jcc(假) → 出口      （break 也挂到这条“出口”链表上）
+//       <S>  jmp D               （continue 的目标也是 D）
+//   出口:
+void Parser::whileStatement() {
+    size_t d = gen_.ind();
+    expect(TK::LParen, "'('");
+    expr();
+    expect(TK::RParen, "')'");
+    int a = gen_.genTest(true, 0);
+    int b = 0;
+    loopBody(&a, &b);
+    gen_.gjmpAddr(d);
+    gen_.gsym(a);
+    gen_.gsymAddr(b, d);
+}
+
+// do S while (c);
+//   D:  <S>
+//   C:  <c>  jcc(真) → D         （continue 的目标是 C）
+//   出口:
+void Parser::doStatement() {
+    size_t d = gen_.ind();
+    int a = 0, b = 0;
+    loopBody(&a, &b);
+    if (!accept(TK::KwWhile)) error("do 语句缺少 while");
+    gen_.gsym(b);
+    expect(TK::LParen, "'('");
+    expr();
+    expect(TK::RParen, "')'");
+    int c = gen_.genTest(false, 0);
+    gen_.gsymAddr(c, d);
+    gen_.gsym(a);
+    expect(TK::Semi, "';'");
+}
+
+// for (init; cond; inc) S:
+//        <init>
+//   D:   <cond> jcc(假) → 出口
+//        jmp → BODY
+//   C:   <inc>  jmp D             （continue 的目标是 C）
+//   BODY:<S>    jmp C
+//   出口:
+// 单遍编译器无法“先看 inc 再生成”，所以要用跳转把 inc 绕过去 —— 这正是 tcc 的做法。
+void Parser::forStatement() {
+    expect(TK::LParen, "'('");
+    syms_.pushScope(); // for (int i = 0; ...) 中的 i 只在循环内可见
+    if (isTypeName()) {
+        localDeclaration(); // 已经吃掉了 ';'
+    } else {
+        if (!tok_.is(TK::Semi)) {
+            expr();
+            gen_.vpop();
+        }
+        expect(TK::Semi, "';'");
+    }
+    size_t d = gen_.ind();
+    size_t c = d;
+    int a = 0, b = 0;
+    if (!tok_.is(TK::Semi)) {
+        expr();
+        a = gen_.genTest(true, 0);
+    }
+    expect(TK::Semi, "';'");
+    if (!tok_.is(TK::RParen)) {
+        int e = gen_.gjmp(0);
+        c = gen_.ind();
+        expr();
+        gen_.vpop();
+        gen_.gjmpAddr(d);
+        gen_.gsym(e);
+    }
+    expect(TK::RParen, "')'");
+    loopBody(&a, &b);
+    gen_.gjmpAddr(c);
+    gen_.gsym(a);
+    gen_.gsymAddr(b, c);
+    syms_.popScope();
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +286,7 @@ static bool isAssignOp(TK k, TK* binop) {
 
 // 赋值是右结合的：a = b = c 等价于 a = (b = c)
 void Parser::assignExpr() {
-    binaryExpr(1);
+    condExpr();
     TK binop;
     if (tok_.is(TK::Assign)) {
         if (!gen_.vtop().lval) error("赋值号左边不是左值");
@@ -175,7 +304,70 @@ void Parser::assignExpr() {
     }
 }
 
-// 二元运算符的优先级（数字越大越优先）
+// c ? a : b
+// 两个分支的值都存入同一个 8 字节栈槽，汇合后以“公共类型”的左值读出。
+// 因为寄存器中的值总是按自身类型规范化过的 64 位数，再按（不窄于它的）公共类型
+// 从内存读出低位，就正好完成了类型转换。
+void Parser::condExpr() {
+    lorExpr();
+    if (!accept(TK::Question)) return;
+    // 两个分支中可能各自发生寄存器溢出，汇合时值栈状态必须一致，所以先全部溢出
+    gen_.saveRegs(1);
+    int t = gen_.genTest(true, 0);
+    int slot = gen_.allocLocal(8, 8);
+
+    expr();
+    TypePtr t1 = gen_.vtop().type;
+    if (t1->isVoid()) gen_.vpop();
+    else gen_.vstoreSlot(slot);
+    int u = gen_.gjmp(0);
+    gen_.gsym(t);
+
+    expect(TK::Colon, "':'");
+    condExpr();
+    TypePtr t2 = gen_.vtop().type;
+    if (t2->isVoid()) gen_.vpop();
+    else gen_.vstoreSlot(slot);
+    gen_.gsym(u);
+
+    if (t1->isVoid() || t2->isVoid()) {
+        gen_.vpushi(0, tyVoid());
+        return;
+    }
+    TypePtr rt;
+    if (t1->isInteger() && t2->isInteger()) rt = usualArithConv(t1, t2);
+    else rt = t1->isPtr() ? t1 : t2;
+    gen_.vpushLocal(rt, slot);
+}
+
+// a || b || c：任何一个为真就跳到“真”出口；全部为假则顺序执行下来。
+// 结果是一个 Jmp 值（跳转来的为 1，顺序执行为 0），完全不需要 setcc。
+void Parser::lorExpr() {
+    landExpr();
+    if (!tok_.is(TK::OrOr)) return;
+    gen_.saveRegs(1);
+    int t = 0;
+    for (;;) {
+        t = gen_.genTest(false, t);
+        if (!accept(TK::OrOr)) break;
+        landExpr();
+    }
+    gen_.vpushJmp(VKind::Jmp, t);
+}
+
+// a && b && c：任何一个为假就跳到“假”出口（JmpI：跳转来的为 0）
+void Parser::landExpr() {
+    binaryExpr(1);
+    if (!tok_.is(TK::AndAnd)) return;
+    gen_.saveRegs(1);
+    int t = 0;
+    for (;;) {
+        t = gen_.genTest(true, t);
+        if (!accept(TK::AndAnd)) break;
+        binaryExpr(1);
+    }
+    gen_.vpushJmp(VKind::JmpI, t);
+}
 static int binaryPrec(TK k) {
     switch (k) {
     case TK::Or: return 1;
@@ -217,9 +409,8 @@ void Parser::unaryExpr() {
         gen_.vpushi(-1, tyInt());
         gen_.genOp(TK::Xor);
     } else if (accept(TK::Not)) {
-        unaryExpr(); // !x 实现为 x == 0
-        gen_.vpushi(0, tyInt());
-        gen_.genOp(TK::Eq);
+        unaryExpr();
+        gen_.genLogicalNot();
     } else if (tok_.is(TK::Inc) || tok_.is(TK::Dec)) {
         TK op = tok_.kind == TK::Inc ? TK::Plus : TK::Minus;
         next();

@@ -32,6 +32,20 @@ void CodeGen::load(int r, const SValue& v) {
         asm_.load(r, RBP, v.slot, 8, true);
         asm_.load(r, r, static_cast<int32_t>(v.c), size, uns);
         break;
+    case VKind::Cmp:
+        asm_.setcc(static_cast<int>(v.c), r);
+        break;
+    case VKind::Jmp:
+    case VKind::JmpI: {
+        // 顺序执行到这里：值为 fall；从跳转链跳过来：值为 !fall
+        int fall = v.kind == VKind::Jmp ? 0 : 1;
+        asm_.movImm(r, fall);
+        size_t over = asm_.jmp32();
+        gsym(static_cast<int>(v.c));
+        asm_.movImm(r, fall ^ 1);
+        asm_.patchRel32(over, asm_.pos());
+        break;
+    }
     }
 }
 
@@ -49,6 +63,7 @@ void CodeGen::store(int r, const SValue& v) {
         break;
     }
     case VKind::Const: errorAt(loc, "内部错误：不能存入常量");
+    default: errorAt(loc, "内部错误：非法的左值");
     }
 }
 
@@ -66,6 +81,7 @@ static int condCode(TK op, bool uns) {
 
 // 整数二元运算（tcc 的 gen_opi）。调用前两个操作数已转换为同一类型。
 void CodeGen::genOpInt(TK op) {
+    if (isFlagLike(vstack_.size() - 1)) gv(); // 右操作数若在标志位中，先物化
     size_t ia = vstack_.size() - 2, ib = vstack_.size() - 1;
     TypePtr t = vstack_[ia].type;
     bool uns = t->isUnsigned;
@@ -117,7 +133,17 @@ void CodeGen::genOpInt(TK op) {
         else if (imm) asm_.aluImm(alu, r, ic);
         else asm_.alu(alu, r, rb);
         int cc = condCode(op, uns);
-        if (cc >= 0) asm_.setcc(cc, r); // 比较：把标志位转成 0/1
+        if (cc >= 0) {
+            // 比较：结果先留在标志位里（Cmp），等到真正需要 0/1 时才用 setcc 物化。
+            // 如果它马上被 if/while 使用，就直接生成 jcc，一条多余指令都没有。
+            vpop();
+            SValue& res = vtop();
+            res.kind = VKind::Cmp;
+            res.lval = false;
+            res.reg = -1;
+            res.c = cc;
+            return;
+        }
         resultReg = r;
     }
 
@@ -139,7 +165,7 @@ void CodeGen::genOpInt(TK op) {
 void CodeGen::genProlog() {
     inFunction_ = true;
     loc_ = 0;
-    retJumps_.clear();
+    retChain_ = 0;
     asm_.push(RBP);
     asm_.movRR(RBP, RSP);
     // 此时还不知道栈帧多大：先写一个占位的 sub rsp, 0，函数结束时再回填（tcc 也是这么做的）
@@ -149,13 +175,13 @@ void CodeGen::genProlog() {
 void CodeGen::genReturn() {
     loadInto(vstack_.size() - 1, RAX);
     vpop();
-    retJumps_.push_back(asm_.jmp32());
+    retChain_ = gjmp(retChain_);
 }
 
 void CodeGen::genEpilog() {
     // 函数末尾没有 return 时返回 0（C99 对 main 的要求；对其他函数也无害）
     asm_.movImm(RAX, 0);
-    for (size_t p : retJumps_) asm_.patchRel32(p, asm_.pos());
+    gsym(retChain_);
     asm_.leave();
     asm_.ret();
     // Win64 与 System V 都要求 call 指令处 rsp 16 字节对齐

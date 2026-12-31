@@ -41,10 +41,19 @@ private:
     // ---- 语句 ----
     void block();
     void statement();
+    void ifStatement();
+    void whileStatement();
+    void doStatement();
+    void forStatement();
+    // 在新的 break/continue 链表上下文中分析循环体
+    void loopBody(int* breakChain, int* continueChain);
 
     // ---- 表达式（按优先级从低到高）----
     void expr();              // 逗号表达式
     void assignExpr();        // 赋值
+    void condExpr();          // ?:
+    void lorExpr();           // ||
+    void landExpr();          // &&
     void binaryExpr(int minPrec);
     void unaryExpr();
     void postfixExpr();
@@ -59,6 +68,9 @@ private:
     CodeGen& gen_;
     SymbolTable syms_;
     TypePtr curRetType_; // 当前函数的返回类型
+    // 当前最内层循环的 break / continue 跳转链（tcc 中作为 block() 的参数 bsym/csym 传递）
+    int* breakChain_ = nullptr;
+    int* continueChain_ = nullptr;
 };
 
 } // namespace mtcc
